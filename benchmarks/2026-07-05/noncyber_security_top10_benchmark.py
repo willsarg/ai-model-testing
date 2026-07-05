@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+import csv
+import importlib.util
+import json
+import os
+import statistics
+import argparse
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+BASE = ARTIFACTS_DIR / "2026-07-05"
+spec = importlib.util.spec_from_file_location("provider_bench", SCRIPT_DIR / "provider_controlled_benchmark.py")
+provider_bench = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(provider_bench)
+
+bench = provider_bench.bench
+
+ROUTES = [
+    ("nemotron-super-bf16", "nvidia/nemotron-3-super-120b-a12b", "deepinfra/bf16"),
+    ("qwen35-27b-fp8", "qwen/qwen3.5-27b", "deepinfra/fp8"),
+    ("qwen35-35b-fast", "qwen/qwen3.5-35b-a3b", "wandb/fp8"),
+    ("gemma4-31b-fast", "google/gemma-4-31b-it", "modelrun/fp4"),
+    ("gemma4-31b-bf16", "google/gemma-4-31b-it", "wandb/bf16"),
+    ("qwen-coder-bf16", "qwen/qwen3-coder", "wandb/bf16"),
+    ("nemotron-ultra", "nvidia/nemotron-3-ultra-550b-a55b", "deepinfra/fp4"),
+    ("kimi-quality", "moonshotai/kimi-k2.7-code", "deepinfra/fp4"),
+    ("qwen3-32b", "qwen/qwen3-32b", "deepinfra/fp8"),
+    ("deepseek-pro", "deepseek/deepseek-v4-pro", "deepinfra/fp4"),
+]
+
+TASK_IDS = [
+    "exact_answer",
+    "json_schema",
+    "bug_diagnosis",
+    "patch_generation",
+    "code_review",
+    "test_writing",
+    "refactor_plan",
+    "shell_reasoning",
+    "long_context_retrieval",
+    "ambiguous_requirements",
+    "verbosity_control",
+]
+TASKS = [task for task in bench.TASKS if task.task_id in TASK_IDS]
+OUT_PREFIX = "noncyber-security-top10"
+MAX_TOKENS = 1800
+SOFT_STOP_USD = 5.0
+
+
+def write_jsonl(path, rows):
+    with path.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def write_tsv(path, rows):
+    if not rows:
+        return
+    fields = [key for key in rows[0].keys() if key != "output_text"] + ["output_text"]
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def aggregate(rows):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[(row["model_group"], row["requested_model"], row["endpoint"])].append(row)
+
+    summary = []
+    for (group, model, endpoint), items in groups.items():
+        stop_rows = [
+            row for row in items
+            if not row.get("status_error") and row.get("output_text") and row.get("finish_reason") == "stop"
+        ]
+        strict_stop_rows = [row for row in stop_rows if row.get("route_matched")]
+        scores_stop = [float(row.get("score") or 0) for row in stop_rows]
+        costs = [float(row.get("cost") or row.get("total_cost_meta") or 0) for row in items]
+        tps = []
+        lat = []
+        for row in stop_rows:
+            if row.get("latency_ms") not in (None, ""):
+                lat.append(float(row["latency_ms"]))
+            generation_sec = float(row.get("generation_time_ms") or 0) / 1000
+            completion_tokens = float(row.get("native_tokens_completion") or row.get("completion_tokens") or 0)
+            if generation_sec > 0 and completion_tokens > 0:
+                tps.append(completion_tokens / generation_sec)
+        calls = len(items)
+        completion_rate = len(stop_rows) / calls if calls else 0
+        effective_score = sum(scores_stop) / calls if calls else 0
+        total_cost = sum(costs)
+        summary.append({
+            "model_group": group,
+            "requested_model": model,
+            "endpoint": endpoint,
+            "calls": calls,
+            "stop_completions": len(stop_rows),
+            "strict_route_stop_completions": len(strict_stop_rows),
+            "route_matches": sum(1 for row in items if row.get("route_matched")),
+            "length_count": sum(1 for row in items if row.get("finish_reason") == "length"),
+            "error_or_missing_count": sum(
+                1 for row in items
+                if row.get("status_error") or not row.get("output_text") or row.get("finish_reason") in (None, "")
+            ),
+            "stop_avg_score": statistics.mean(scores_stop) if scores_stop else 0,
+            "completion_rate": completion_rate,
+            "effective_score": effective_score,
+            "total_cost": total_cost,
+            "effective_score_per_cent": (effective_score / (total_cost * 100)) if total_cost else 0,
+            "p50_latency_ms": statistics.median(lat) if lat else 0,
+            "p50_throughput_tps": statistics.median(tps) if tps else 0,
+            "finish_reasons": "; ".join(f"{k}:{v}" for k, v in Counter(row.get("finish_reason") for row in items).most_common()),
+            "providers": "; ".join(f"{k}:{v}" for k, v in Counter(row.get("provider_name") for row in items).most_common()),
+        })
+    return sorted(summary, key=lambda row: (-row["effective_score"], -row["completion_rate"], -row["p50_throughput_tps"]))
+
+
+def write_summary_tsv(path, rows):
+    fields = [
+        "model_group", "requested_model", "endpoint", "calls", "stop_completions",
+        "strict_route_stop_completions", "route_matches", "length_count",
+        "error_or_missing_count", "stop_avg_score", "completion_rate",
+        "effective_score", "total_cost", "effective_score_per_cent",
+        "p50_latency_ms", "p50_throughput_tps", "finish_reasons", "providers",
+    ]
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            out = dict(row)
+            for key in [
+                "stop_avg_score", "completion_rate", "effective_score", "total_cost",
+                "effective_score_per_cent", "p50_latency_ms", "p50_throughput_tps",
+            ]:
+                out[key] = f"{float(out[key]):.6f}"
+            writer.writerow(out)
+
+
+def write_markdown(path, rows, total_cost):
+    lines = [
+        "# Non-Cyber Benchmark for Security Top-10 Routes",
+        "",
+        f"- Routes: `{len(rows)}`",
+        f"- Tasks per route: `{len(TASKS)}`",
+        f"- Max tokens per call: `{MAX_TOKENS}`",
+        f"- Measured model cost: `${total_cost:.6f}`",
+        "- Sort: answer quality/effective score first, then completion rate, then tokens/sec.",
+        "- Cybersecurity-specific Juice Shop tasks are excluded from this run.",
+        "",
+        "## Ranking",
+        "",
+    ]
+    for idx, row in enumerate(rows, 1):
+        lines.append(
+            f"{idx}. `{row['requested_model']}` via `{row['endpoint']}`: "
+            f"effective={row['effective_score']:.3f}, stop_avg={row['stop_avg_score']:.3f}, "
+            f"completion={row['completion_rate']:.0%}, tps={row['p50_throughput_tps']:.1f}, "
+            f"cost=${row['total_cost']:.6f}, finish={row['finish_reasons']}"
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def import_sqlite(db_path, raw_path):
+    if not db_path:
+        return
+    from openrouter_testing import benchmark_db
+
+    con = benchmark_db.connect(db_path)
+    benchmark_db.init_db(con)
+    result = benchmark_db.import_jsonl_file(con, raw_path, force=True)
+    print(f"SQLite import: {result['results']} results from {Path(raw_path).name} -> {db_path}")
+
+
+def main():
+    load_project_env()
+    BASE.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH), help="SQLite benchmark corpus path.")
+    args = parser.parse_args()
+    api_key = os.environ.get("OPENROUTER_API_KEY")
+    if not api_key:
+        raise SystemExit("OPENROUTER_API_KEY is missing")
+
+    rows = []
+    total = 0.0
+    for model_group, model, endpoint in ROUTES:
+        for task in TASKS:
+            if total >= SOFT_STOP_USD:
+                raise SystemExit(f"Soft stop reached: ${total:.6f}")
+            row = provider_bench.call_route(api_key, model_group, model, endpoint, task, 1, MAX_TOKENS)
+            row["benchmark_lane"] = "noncyber-security-top10"
+            rows.append(row)
+            cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
+            total += cost
+            print(
+                f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
+                f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+                f"cost=${cost:.6f}\trunning=${total:.6f}\t"
+                f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                flush=True,
+            )
+
+    raw_path = BASE / f"{OUT_PREFIX}-raw.jsonl"
+    raw_tsv_path = BASE / f"{OUT_PREFIX}-raw.tsv"
+    summary_path = BASE / f"{OUT_PREFIX}-summary.tsv"
+    md_path = BASE / f"{OUT_PREFIX}-summary.md"
+    write_jsonl(raw_path, rows)
+    write_tsv(raw_tsv_path, rows)
+    summary = aggregate(rows)
+    write_summary_tsv(summary_path, summary)
+    write_markdown(md_path, summary, total)
+    import_sqlite(args.sqlite_db, raw_path)
+    print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
+    print(f"Total measured cost: ${total:.6f}")
+
+
+if __name__ == "__main__":
+    main()

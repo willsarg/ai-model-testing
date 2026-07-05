@@ -1,0 +1,22 @@
+[project]
+name = "openrouter-testing"
+version = "0.1.0"
+description = "Local OpenRouter model and provider benchmark harnesses."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+or-import-results = "openrouter_testing.cli.import_results:main"
+or-snapshot-metadata = "openrouter_testing.cli.snapshot_metadata:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+package = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
