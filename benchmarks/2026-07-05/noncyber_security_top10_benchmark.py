@@ -86,6 +86,10 @@ def row_key(row):
     )
 
 
+def row_cost(row):
+    return float(row.get("cost") or row.get("total_cost_meta") or 0)
+
+
 def is_retry_worthy(status_error):
     if not status_error:
         return False
@@ -286,7 +290,7 @@ def main():
     completed = set()
     if not args.no_resume:
         completed = {row_key(row) for row in rows if is_row_done(row)}
-    total = sum(float(row.get("cost") or row.get("total_cost_meta") or 0) for row in rows)
+    total = sum(row_cost(row) for row in rows)
     print(
         f"Prepared routes={len(routes)} tasks={len(tasks)} existing_rows={len(rows)} "
         f"skipped_existing={len(completed)} existing_cost=${total:.6f}",
@@ -303,13 +307,14 @@ def main():
                 row = provider_bench.call_route(client, model_group, model, endpoint, task, 1, args.max_tokens)
                 row["benchmark_lane"] = benchmark_lane
                 row["run_out_prefix"] = args.out_prefix
+                cost = row_cost(row)
                 if key in row_index:
+                    total -= row_cost(rows[row_index[key]])
                     rows[row_index[key]] = row
                 else:
                     row_index[key] = len(rows)
                     rows.append(row)
                 append_jsonl(raw_path, row)
-                cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
                 total += cost
                 print(
                     f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
