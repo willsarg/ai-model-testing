@@ -72,15 +72,19 @@ def selected_endpoints(endpoints, endpoint_args, max_endpoints):
         wanted = set(endpoint_args)
         selected = [endpoint for endpoint in endpoints if endpoint.tag in wanted]
     else:
+        # The DeepSeek V4 Flash providers that are both ZDR-capable and allowed on
+        # this account, confirmed 2026-07-05 by pinning each with zdr=true (the
+        # other 9 catalog endpoints return HTTP 404 under ZDR for this account:
+        # gmicloud, baidu, digitalocean, streamlake, siliconflow, alibaba,
+        # akashml, deepseek; venice was rate-limited and unconfirmed).
         preferred = [
             "deepinfra/fp4",
             "novita/fp8",
             "parasail/fp8",
             "atlas-cloud/fp4",
             "fireworks",
-            "deepseek",
-            "gmicloud/fp8",
             "wandb/fp8",
+            "morph",
         ]
         by_tag = {endpoint.tag: endpoint for endpoint in endpoints}
         selected = [by_tag[tag] for tag in preferred if tag in by_tag]
@@ -556,7 +560,7 @@ def parse_args():
     parser.add_argument("--base-url", default="http://127.0.0.1:3000")
     parser.add_argument("--sqlite-db", default=str(DB_PATH))
     parser.add_argument("--out-prefix", default=OUT_PREFIX)
-    parser.add_argument("--endpoint", action="append", help="Endpoint tag to include. Defaults to selected cheap/known endpoints.")
+    parser.add_argument("--endpoint", action="append", help="Endpoint tag to include. Defaults to the ZDR + account-allowed DeepSeek Flash endpoints.")
     parser.add_argument("--max-endpoints", type=int, default=8)
     parser.add_argument("--max-presets", type=int, help="Limit presets per endpoint.")
     parser.add_argument("--soft-stop-usd", type=float, default=1.0)

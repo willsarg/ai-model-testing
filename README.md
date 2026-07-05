@@ -80,20 +80,14 @@ uv run python benchmarks/2026-07-05/deepseek_flash_parameter_sweep.py \
   --out-prefix deepseek-flash-param-concurrency-test
 ```
 
-Run the bounded DeepSeek Flash parameter sweep:
+Run the bounded DeepSeek Flash parameter sweep (defaults to the 7 ZDR + account-allowed endpoints):
 
 ```bash
 uv run python benchmarks/2026-07-05/deepseek_flash_parameter_sweep.py \
   --force \
   --soft-stop-usd 0.5 \
-  --concurrency 6 \
-  --per-endpoint-concurrency 1 \
-  --endpoint deepinfra/fp4 \
-  --endpoint novita/fp8 \
-  --endpoint parasail/fp8 \
-  --endpoint atlas-cloud/fp4 \
-  --endpoint fireworks \
-  --endpoint wandb/fp8
+  --concurrency 7 \
+  --per-endpoint-concurrency 1
 ```
 
 ## Running the benchmarks
@@ -123,7 +117,7 @@ Concurrency note: `--concurrency` controls total worker count. `--per-endpoint-c
 
 DeepSeek Flash model ID: `deepseek/deepseek-v4-flash`.
 
-Known useful endpoints from smoke testing:
+ZDR + account-allowed endpoints (confirmed 2026-07-05 by pinning each with `zdr=true`). These are the sweep's default endpoint list:
 
 - `deepinfra/fp4`
 - `novita/fp8`
@@ -131,11 +125,9 @@ Known useful endpoints from smoke testing:
 - `atlas-cloud/fp4`
 - `fireworks`
 - `wandb/fp8`
+- `morph`
 
-Known failing or account-blocked endpoints in prior tests:
-
-- `deepseek`
-- `gmicloud/fp8`
+Account-blocked under ZDR (HTTP 404): `gmicloud/fp8`, `baidu/fp8`, `digitalocean`, `streamlake/fp8`, `siliconflow/fp8`, `alibaba`, `akashml/fp8`, `deepseek`. (`venice` was rate-limited and left unconfirmed.)
 
 ## Safety
 
