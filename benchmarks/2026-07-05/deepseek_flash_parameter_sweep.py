@@ -112,7 +112,6 @@ def base_params(endpoint, max_tokens, response_format=None):
         "temperature": 0,
         "seed": 7,
         "reasoning": {"effort": "high"},
-        "include_reasoning": True,
         "provider": provider_preferences(endpoint),
     }
     if response_format:
@@ -125,7 +124,6 @@ def param_presets(endpoint):
     presets = [
         ("baseline", {}),
         ("reasoning_xhigh", {"reasoning": {"effort": "xhigh"}}),
-        ("no_reasoning_echo", {"include_reasoning": False}),
         ("temperature_0_2", {"temperature": 0.2, "top_p": 0.95}),
         ("temperature_0_7", {"temperature": 0.7, "top_p": 0.95}),
     ]
