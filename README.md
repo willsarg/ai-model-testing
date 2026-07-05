@@ -96,6 +96,25 @@ uv run python benchmarks/2026-07-05/deepseek_flash_parameter_sweep.py \
   --endpoint wandb/fp8
 ```
 
+## Running the benchmarks
+
+Every harness runs through the SDK-backed client (`openrouter_client.py`) and streams results to JSONL + TSV + SQLite as they complete. All harnesses need `OPENROUTER_API_KEY`; only the Juice Shop lanes need OWASP Juice Shop running at `http://127.0.0.1:3000` (`juice_shop_security_benchmark.py`, plus the frontier/deepseek suites unless run with `--skip-juice`).
+
+- **Spend is capped and partial results are never lost.** Each harness takes a soft-stop budget (`--soft-stop-usd`, or a module constant). When it trips, the run stops issuing calls but still flushes everything collected so far.
+- **Performance — use concurrency.** After each model call the harness fetches OpenRouter generation metadata (`provider_name`, native token counts, `generation_time`, cost). That endpoint is eventually-consistent, so it adds ~5–9s of polling per call. The DeepSeek sweep hides this behind `--concurrency` by interleaving providers, so a real run wants high concurrency (e.g. `--concurrency 8`) across several `--endpoint`s. At `--concurrency 1–2` it will feel very slow. The single-threaded harnesses (`provider_controlled`, `noncyber`) pay that latency per call by design.
+- **Provider `HTTP 429`s** under concurrency are recorded as row errors, not crashes; lower `--per-endpoint-concurrency` or drop the throttled provider.
+
+A fast, self-contained real run (no Juice Shop needed):
+
+```bash
+uv run python benchmarks/2026-07-05/deepseek_flash_parameter_sweep.py \
+  --force --skip-juice \
+  --endpoint deepinfra/fp4 --endpoint novita/fp8 --endpoint parasail/fp8 \
+  --endpoint atlas-cloud/fp4 --endpoint wandb/fp8 \
+  --max-presets 2 --concurrency 8 --per-endpoint-concurrency 1 \
+  --soft-stop-usd 0.10
+```
+
 ## Current Context
 
 The SQLite corpus tracks raw rows, canonical results, route configs, model calls, endpoint snapshots, and imports. The current work item is DeepSeek Flash parameter/provider sweeps, with jobs interleaved across endpoints and streamed to SQLite as they complete.
