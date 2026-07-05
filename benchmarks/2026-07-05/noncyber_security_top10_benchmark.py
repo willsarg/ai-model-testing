@@ -99,7 +99,10 @@ def is_retry_worthy(status_error):
 
 
 def is_row_done(row):
-    return not row.get("status_error") or not is_retry_worthy(row.get("status_error"))
+    status_error = row.get("status_error")
+    if status_error:
+        return not is_retry_worthy(status_error)
+    return bool(row.get("output_text")) and row.get("finish_reason") == "stop"
 
 
 def write_jsonl(path, rows):
@@ -279,6 +282,7 @@ def main():
                 path.unlink()
 
     rows = [] if args.force else read_jsonl(raw_path)
+    row_index = {row_key(row): idx for idx, row in enumerate(rows)}
     completed = set()
     if not args.no_resume:
         completed = {row_key(row) for row in rows if is_row_done(row)}
@@ -299,7 +303,11 @@ def main():
                 row = provider_bench.call_route(client, model_group, model, endpoint, task, 1, args.max_tokens)
                 row["benchmark_lane"] = benchmark_lane
                 row["run_out_prefix"] = args.out_prefix
-                rows.append(row)
+                if key in row_index:
+                    rows[row_index[key]] = row
+                else:
+                    row_index[key] = len(rows)
+                    rows.append(row)
                 append_jsonl(raw_path, row)
                 cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
                 total += cost
