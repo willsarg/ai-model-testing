@@ -7,6 +7,7 @@ This repo was extracted from ad hoc Codex work in `~/.codex/openrouter-benchmark
 ## Layout
 
 - `src/openrouter_testing/`: reusable Python package code.
+- `src/openrouter_testing/openrouter_client.py`: shared OpenRouter access, backed by the official `openrouter` SDK. All model calls, provider pinning, and generation-metadata fetches route through here.
 - `src/openrouter_testing/benchmark_db.py`: SQLite schema and import helpers.
 - `benchmarks/2026-07-05/`: runnable benchmark harnesses from the 2026-07-05 research pass.
 - `artifacts/2026-07-05/`: historical JSONL/TSV/Markdown outputs copied from `.codex`.
@@ -25,6 +26,8 @@ Do not use the management key for benchmark model calls. OpenRouter accepts it a
 
 ## Setup
 
+Model calls go through the official [`openrouter`](https://pypi.org/project/openrouter/) Python SDK, which `uv sync` installs along with the package:
+
 ```bash
 cd ~/Documents/Github/local/openrouter_testing
 uv sync
@@ -42,6 +45,12 @@ Compile all migrated code:
 
 ```bash
 uv run python -m compileall src benchmarks
+```
+
+Run the test suite (offline unit + regression tests):
+
+```bash
+uv run python -m pytest -q
 ```
 
 Import raw JSONL artifacts into SQLite:

@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, load_project_env
+from openrouter_testing.openrouter_client import make_client
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -234,9 +235,7 @@ def main():
     load_project_env()
     BASE.mkdir(parents=True, exist_ok=True)
     args = parse_args()
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENROUTER_API_KEY is missing")
+    client = make_client()
 
     rows = []
     total = 0.0
@@ -247,7 +246,7 @@ def main():
             for task in provider_bench.TASKS:
                 if total >= SOFT_STOP_USD:
                     raise SystemExit(f"Soft stop reached: ${total:.4f}")
-                row = provider_bench.call_route(api_key, model_group, model, endpoint, task, 1, MAX_TOKENS)
+                row = provider_bench.call_route(client, model_group, model, endpoint, task, 1, MAX_TOKENS)
                 row["rerun_max_tokens"] = MAX_TOKENS
                 rows.append(row)
                 cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
@@ -259,8 +258,8 @@ def main():
                     f"running=${total:.6f}\terr={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
                     flush=True,
                 )
-    except KeyboardInterrupt:
-        print("\nInterrupted; writing partial rerun artifacts.", flush=True)
+    except (KeyboardInterrupt, SystemExit):
+        print("\nStopped (soft stop or interrupt); writing partial rerun artifacts.", flush=True)
 
     raw_path = BASE / f"{OUT_PREFIX}-raw.jsonl"
     raw_tsv_path = BASE / f"{OUT_PREFIX}-raw.tsv"

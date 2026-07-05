@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, load_project_env
+from openrouter_testing.openrouter_client import make_client, send_response
 
 
 MODELS = [
@@ -201,37 +202,6 @@ Question: Name the package manager, database, and risk area in one sentence.""",
 )
 
 
-def request_json(url, key, body=None, extra_headers=None, timeout=90):
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://codex.local",
-        "X-Title": "Codex OpenRouter $5 Benchmark",
-    }
-    if extra_headers:
-        headers.update(extra_headers)
-    data = None if body is None else json.dumps(body).encode("utf-8")
-    method = "GET" if body is None else "POST"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    start = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            elapsed = time.perf_counter() - start
-            return json.loads(raw), elapsed, dict(resp.headers), None
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        elapsed = time.perf_counter() - start
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            payload = {"raw": raw}
-        return payload, elapsed, dict(exc.headers), f"HTTP {exc.code}"
-    except Exception as exc:
-        elapsed = time.perf_counter() - start
-        return {}, elapsed, {}, repr(exc)
-
-
 def output_text(response):
     parts = []
     for item in response.get("output") or []:
@@ -294,9 +264,10 @@ def check_score(text, checks):
     }
 
 
-def get_catalog_prices(key):
-    data, _, _, err = request_json("https://openrouter.ai/api/v1/models", key)
-    if err:
+def get_catalog_prices(client):
+    try:
+        data = client.models.list().model_dump(by_alias=True)
+    except Exception:
         return {}
     out = {}
     for item in data.get("data", []):
@@ -315,10 +286,11 @@ def get_catalog_prices(key):
     return out
 
 
-def endpoint_cache_rows(key, model):
-    url = f"https://openrouter.ai/api/v1/models/{model}/endpoints"
-    data, _, _, err = request_json(url, key)
-    if err:
+def endpoint_cache_rows(client, model):
+    author, _, slug = model.partition("/")
+    try:
+        data = client.endpoints.list(author=author, slug=slug).model_dump(by_alias=True)
+    except Exception:
         return []
     rows = []
     for endpoint in ((data.get("data") or {}).get("endpoints") or []):
@@ -342,21 +314,16 @@ def endpoint_cache_rows(key, model):
     return rows
 
 
-def call_model(key, profile, model, task, repetition, cache_header=False):
-    body = {
-        "model": model,
-        "input": task.prompt,
-        "max_output_tokens": task.max_output_tokens,
-    }
-    headers = {}
+def call_model(client, profile, model, task, repetition, cache_header=False):
+    extra = {}
     if cache_header:
-        headers["X-OpenRouter-Cache"] = "true"
-    data, elapsed, response_headers, err = request_json(
-        "https://openrouter.ai/api/v1/responses",
-        key,
-        body,
-        extra_headers=headers,
-        timeout=120,
+        extra["http_headers"] = {"X-OpenRouter-Cache": "true"}
+    data, elapsed, err = send_response(
+        client,
+        model=model,
+        input=task.prompt,
+        max_output_tokens=task.max_output_tokens,
+        **extra,
     )
     text = output_text(data)
     usage = data.get("usage") or {}
@@ -389,10 +356,7 @@ def call_model(key, profile, model, task, repetition, cache_header=False):
         "status": data.get("status"),
         "error": err or data.get("error"),
         "output_text": text,
-        "response_headers_subset": {
-            k: v for k, v in response_headers.items()
-            if k.lower().startswith("x-") or k.lower() in {"cache-control"}
-        },
+        "response_headers_subset": {},
         **score,
     }
 
@@ -556,19 +520,17 @@ def main():
     parser.add_argument("--cache-reps", type=int, default=3)
     args = parser.parse_args()
 
-    key = os.environ.get("OPENROUTER_API_KEY")
-    if not key:
-        raise SystemExit("OPENROUTER_API_KEY is not set")
+    client = make_client()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    catalog = get_catalog_prices(key)
+    catalog = get_catalog_prices(client)
     (out_dir / "catalog-prices.json").write_text(json.dumps(catalog, indent=2, sort_keys=True), encoding="utf-8")
 
     endpoint_rows = []
     for _, model in MODELS:
-        endpoint_rows.extend(endpoint_cache_rows(key, model))
+        endpoint_rows.extend(endpoint_cache_rows(client, model))
     write_tsv(
         out_dir / "endpoint-cache-pricing.tsv",
         endpoint_rows,
@@ -578,67 +540,69 @@ def main():
     rows = []
     total_cost = 0.0
 
-    for rep in range(1, args.reps + 1):
-        for task in TASKS:
-            for profile, model in MODELS:
+    try:
+        for rep in range(1, args.reps + 1):
+            for task in TASKS:
+                for profile, model in MODELS:
+                    if total_cost >= args.soft_stop:
+                        raise SystemExit(f"Soft stop reached before call: ${total_cost:.4f}")
+                    row = call_model(client, profile, model, task, rep, cache_header=False)
+                    rows.append(row)
+                    total_cost += row["cost"]
+                    print(
+                        f"{profile}\t{task.task_id}\trep={rep}\tscore={row['score']:.2f}\t"
+                        f"cost=${row['cost']:.6f}\telapsed={row['elapsed_sec']:.2f}s\terror={row['error']}",
+                        flush=True,
+                    )
+
+        cache_models = {
+            "openrouter-glm",
+            "openrouter-mimo",
+            "openrouter-minimax",
+            "openrouter-qwen-coder",
+            "openrouter-deepseek-pro",
+        }
+        for profile, model in MODELS:
+            if profile not in cache_models:
+                continue
+            for rep in range(1, args.cache_reps + 1):
                 if total_cost >= args.soft_stop:
-                    raise SystemExit(f"Soft stop reached before call: ${total_cost:.4f}")
-                row = call_model(key, profile, model, task, rep, cache_header=False)
+                    raise SystemExit(f"Soft stop reached before cache call: ${total_cost:.4f}")
+                row = call_model(client, profile, model, CACHE_TASK, rep, cache_header=True)
                 rows.append(row)
                 total_cost += row["cost"]
                 print(
-                    f"{profile}\t{task.task_id}\trep={rep}\tscore={row['score']:.2f}\t"
-                    f"cost=${row['cost']:.6f}\telapsed={row['elapsed_sec']:.2f}s\terror={row['error']}",
+                    f"{profile}\tcache_probe\trep={rep}\tscore={row['score']:.2f}\t"
+                    f"cached={row['cached_tokens']}\tcost=${row['cost']:.6f}\telapsed={row['elapsed_sec']:.2f}s\terror={row['error']}",
                     flush=True,
                 )
-
-    cache_models = {
-        "openrouter-glm",
-        "openrouter-mimo",
-        "openrouter-minimax",
-        "openrouter-qwen-coder",
-        "openrouter-deepseek-pro",
-    }
-    for profile, model in MODELS:
-        if profile not in cache_models:
-            continue
-        for rep in range(1, args.cache_reps + 1):
-            if total_cost >= args.soft_stop:
-                raise SystemExit(f"Soft stop reached before cache call: ${total_cost:.4f}")
-            row = call_model(key, profile, model, CACHE_TASK, rep, cache_header=True)
-            rows.append(row)
-            total_cost += row["cost"]
-            print(
-                f"{profile}\tcache_probe\trep={rep}\tscore={row['score']:.2f}\t"
-                f"cached={row['cached_tokens']}\tcost=${row['cost']:.6f}\telapsed={row['elapsed_sec']:.2f}s\terror={row['error']}",
-                flush=True,
+    finally:
+        if rows:
+            raw_path = out_dir / "raw-results.jsonl"
+            write_jsonl(raw_path, rows)
+            summary = aggregate(rows)
+            cache_rows = cache_summary(rows)
+            write_tsv(
+                out_dir / "summary.tsv",
+                summary,
+                [
+                    "profile",
+                    "calls",
+                    "failures",
+                    "total_cost",
+                    "avg_score",
+                    "score_per_cent",
+                    "avg_latency_sec",
+                    "p50_latency_sec",
+                    "avg_output_tokens_per_sec",
+                    "total_input_tokens",
+                    "total_output_tokens",
+                ],
             )
-
-    raw_path = out_dir / "raw-results.jsonl"
-    write_jsonl(raw_path, rows)
-    summary = aggregate(rows)
-    cache_rows = cache_summary(rows)
-    write_tsv(
-        out_dir / "summary.tsv",
-        summary,
-        [
-            "profile",
-            "calls",
-            "failures",
-            "total_cost",
-            "avg_score",
-            "score_per_cent",
-            "avg_latency_sec",
-            "p50_latency_sec",
-            "avg_output_tokens_per_sec",
-            "total_input_tokens",
-            "total_output_tokens",
-        ],
-    )
-    write_tsv(out_dir / "cache.tsv", cache_rows, ["profile", "calls", "costs", "latencies_sec", "cached_tokens", "scores"])
-    write_report(out_dir / "recommendation.md", summary, cache_rows, endpoint_rows, total_cost, args.budget)
-    print(f"\nWrote {raw_path}")
-    print(f"Total measured cost: ${total_cost:.6f}")
+            write_tsv(out_dir / "cache.tsv", cache_rows, ["profile", "calls", "costs", "latencies_sec", "cached_tokens", "scores"])
+            write_report(out_dir / "recommendation.md", summary, cache_rows, endpoint_rows, total_cost, args.budget)
+            print(f"\nWrote {raw_path}")
+            print(f"Total measured cost: ${total_cost:.6f}")
 
 
 if __name__ == "__main__":

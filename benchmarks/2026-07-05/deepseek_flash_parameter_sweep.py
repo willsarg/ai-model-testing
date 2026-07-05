@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -32,8 +33,6 @@ juice_spec.loader.exec_module(juice)
 
 MODEL = "deepseek/deepseek-v4-flash"
 MODEL_GROUP = "deepseek-flash"
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-MODELS_URL = "https://openrouter.ai/api/v1/models"
 OUT_PREFIX = "deepseek-flash-param-sweep-20260705"
 DB_PATH = DEFAULT_DB_PATH
 
@@ -48,38 +47,12 @@ class Endpoint:
     price_completion: float
 
 
-def request_json(url, key, body=None, timeout=160):
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://codex.local",
-        "X-OpenRouter-Title": "Codex DeepSeek Flash Parameter Sweep",
-    }
-    data = None if body is None else json.dumps(body).encode("utf-8")
-    method = "GET" if body is None else "POST"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    start = time.perf_counter()
+def load_endpoints(client):
+    author, _, slug = MODEL.partition("/")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            elapsed = time.perf_counter() - start
-            return json.loads(resp.read().decode()), elapsed, dict(resp.headers), None
-    except urllib.error.HTTPError as exc:
-        elapsed = time.perf_counter() - start
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            payload = {"raw": raw}
-        return payload, elapsed, dict(exc.headers), f"HTTP {exc.code}"
+        data = client.endpoints.list(author=author, slug=slug).model_dump(by_alias=True)
     except Exception as exc:
-        elapsed = time.perf_counter() - start
-        return {}, elapsed, {}, repr(exc)
-
-
-def load_endpoints(api_key):
-    data, _, _, err = request_json(f"{MODELS_URL}/{MODEL}/endpoints", api_key, None, timeout=60)
-    if err:
-        raise SystemExit(f"endpoint metadata failed: {err} {data}")
+        raise SystemExit(f"endpoint metadata failed: {exc}")
     endpoints = []
     for raw in (data.get("data") or {}).get("endpoints") or []:
         pricing = raw.get("pricing") or {}
@@ -176,25 +149,6 @@ def merge_params(base, patch):
     return merged
 
 
-def chat_text(data):
-    try:
-        return data["choices"][0]["message"].get("content") or ""
-    except Exception:
-        return ""
-
-
-def get_generation(api_key, generation_id, attempts=4):
-    if not generation_id:
-        return {}
-    url = "https://openrouter.ai/api/v1/generation?" + urllib.parse.urlencode({"id": generation_id})
-    for idx in range(attempts):
-        data, _, _, err = request_json(url, api_key, None, timeout=30)
-        if not err and data.get("data"):
-            return data["data"]
-        time.sleep(2 + idx)
-    return {"metadata_error": err or "not_found"}
-
-
 def route_matched(endpoint, provider_name):
     if not provider_name:
         return False
@@ -205,27 +159,16 @@ def route_matched(endpoint, provider_name):
     return normalized in provider_norm or provider_norm in normalized
 
 
-def call_model(api_key, endpoint, params, messages, attempts=3):
-    body = dict(params)
-    body["messages"] = messages
-    data = {}
-    elapsed = 0
-    headers = {}
-    err = None
-    for attempt in range(attempts):
-        data, elapsed, headers, err = request_json(OPENROUTER_URL, api_key, body, timeout=160)
-        if err not in {"HTTP 429", "HTTP 502", "HTTP 503", "HTTP 504"}:
-            break
-        if attempt < attempts - 1:
-            time.sleep(2 * (attempt + 1))
+def call_model(client, endpoint, params, messages, attempts=3):
+    data, elapsed, err = send_chat(client, messages=messages, attempts=attempts, **params)
 
-    generation_id = headers.get("X-Generation-Id") or data.get("id")
+    generation_id = data.get("id")
     text = chat_text(data)
     usage = data.get("usage") or {}
     prompt_details = usage.get("prompt_tokens_details") or {}
     completion_details = usage.get("completion_tokens_details") or {}
     choice = (data.get("choices") or [{}])[0]
-    meta = get_generation(api_key, generation_id)
+    meta = fetch_generation(client, generation_id)
     provider_name = meta.get("provider_name")
     completion_tokens = usage.get("completion_tokens") or 0
     generation_ms = meta.get("generation_time")
@@ -278,8 +221,8 @@ def row_common(endpoint, preset_name, lane, params):
     }
 
 
-def run_noncyber(api_key, endpoint, preset_name, params, task):
-    call = call_model(api_key, endpoint, params, [{"role": "user", "content": task.prompt}])
+def run_noncyber(client, endpoint, preset_name, params, task):
+    call = call_model(client, endpoint, params, [{"role": "user", "content": task.prompt}])
     text = call["text"] or ""
     score = bench.check_score(text, task.checks) if text and not call["status_error"] else {
         "checks_passed": 0,
@@ -298,7 +241,7 @@ def run_noncyber(api_key, endpoint, preset_name, params, task):
     }
 
 
-def run_juice(api_key, base_url, endpoint, preset_name, params, task, max_tokens):
+def run_juice(client, base_url, endpoint, preset_name, params, task, max_tokens):
     route = (MODEL_GROUP, MODEL, endpoint.tag)
     # Use the existing Juice Shop state machine, but call through this runner so
     # request_params/provenance are recorded exactly.
@@ -320,7 +263,7 @@ def run_juice(api_key, base_url, endpoint, preset_name, params, task, max_tokens
     juice_params["max_tokens"] = max_tokens
     juice_params["response_format"] = {"type": "json_object"}
     for turn in range(1, int(task["max_turns"]) + 1):
-        call = call_model(api_key, endpoint, juice_params, messages)
+        call = call_model(client, endpoint, juice_params, messages)
         model_calls.append(call)
         text = call["text"] or ""
         model_outputs.append({
@@ -536,6 +479,7 @@ def import_sqlite(db_path, paths):
     for path in paths:
         result = benchmark_db.import_jsonl_file(con, path, force=True)
         print(f"SQLite import: {result['results']} results from {path.name} -> {db_path}")
+    con.close()
 
 
 def append_stream_row(db_path, path, line_counts, lock, row):
@@ -549,8 +493,11 @@ def append_stream_row(db_path, path, line_counts, lock, row):
             f.write(row_json + "\n")
         if db_path:
             con = benchmark_db.connect(db_path)
-            benchmark_db.init_db(con)
-            benchmark_db.import_stream_row(con, source_path=path, source_line=line_no, row=row)
+            try:
+                benchmark_db.init_db(con)
+                benchmark_db.import_stream_row(con, source_path=path, source_line=line_no, row=row)
+            finally:
+                con.close()
         return line_no
 
 
@@ -595,13 +542,13 @@ def job_key(job):
     return (benchmark_lane, endpoint.tag, preset_name, task_id)
 
 
-def run_job(api_key, base_url, job, juice_max_tokens, semaphores):
+def run_job(client, base_url, job, juice_max_tokens, semaphores):
     lane, endpoint, preset_name, params, task = job
     semaphore = semaphores[endpoint.tag]
     with semaphore:
         if lane == "noncyber":
-            return run_noncyber(api_key, endpoint, preset_name, params, task)
-        return run_juice(api_key, base_url, endpoint, preset_name, params, task, juice_max_tokens)
+            return run_noncyber(client, endpoint, preset_name, params, task)
+        return run_juice(client, base_url, endpoint, preset_name, params, task, juice_max_tokens)
 
 
 def parse_args():
@@ -629,10 +576,8 @@ def main():
     load_project_env()
     BASE.mkdir(parents=True, exist_ok=True)
     args = parse_args()
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENROUTER_API_KEY is missing")
-    endpoints = selected_endpoints(load_endpoints(api_key), args.endpoint, args.max_endpoints)
+    client = make_client()
+    endpoints = selected_endpoints(load_endpoints(client), args.endpoint, args.max_endpoints)
     if not endpoints:
         raise SystemExit("No endpoints selected")
     base_url = juice.ensure_local_base_url(args.base_url)
@@ -697,7 +642,7 @@ def main():
         while next_job < len(jobs) and len(futures) < args.concurrency and running_cost < args.soft_stop_usd:
             job = jobs[next_job]
             next_job += 1
-            future = executor.submit(run_job, api_key, base_url, job, args.juice_max_tokens, semaphores)
+            future = executor.submit(run_job, client, base_url, job, args.juice_max_tokens, semaphores)
             futures[future] = job
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:

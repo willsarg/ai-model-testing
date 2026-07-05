@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -28,7 +29,6 @@ juice = importlib.util.module_from_spec(juice_spec)
 juice_spec.loader.exec_module(juice)
 
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OUT_PREFIX = "frontier-full-suite-20260705"
 DB_PATH = DEFAULT_DB_PATH
 
@@ -38,6 +38,9 @@ class FrontierRoute:
     model_group: str
     model: str
     endpoint: str
+    # Some models (e.g. Anthropic Haiku) ignore reasoning.effort entirely, so
+    # sweeping low/medium produces identical rows. Gate the sweep on this.
+    supports_effort: bool = True
 
 
 ROUTES = [
@@ -45,60 +48,17 @@ ROUTES = [
     FrontierRoute("gpt54", "openai/gpt-5.4", "azure"),
     FrontierRoute("opus48", "anthropic/claude-opus-4.8", "amazon-bedrock/us"),
     FrontierRoute("sonnet5", "anthropic/claude-sonnet-5", "amazon-bedrock/claude-on-aws"),
-    FrontierRoute("haiku45", "anthropic/claude-haiku-4.5", "amazon-bedrock/global"),
-    # Fable is visible in the OpenRouter catalog, but all listed endpoints
-    # returned HTTP 404 in the 2026-07-05 smoke probe for this account/API path.
+    FrontierRoute("haiku45", "anthropic/claude-haiku-4.5", "amazon-bedrock/global", supports_effort=False),
+    # Fable 5 (anthropic/claude-fable-5) is now GA with live endpoints — a
+    # 2026-07-05 SDK re-probe found azure, amazon-bedrock/us, anthropic, and
+    # amazon-bedrock/claude-on-aws, unlike the earlier all-404 result. To include
+    # it add e.g.:
+    #   FrontierRoute("fable5", "anthropic/claude-fable-5", "amazon-bedrock/us"),
+    # It is left out of the default run because it is ~2x Opus pricing.
 ]
 
 EFFORTS = ["low", "medium"]
 NONCYBER_TASKS = [task for task in bench.TASKS if task.task_id != "security_edge_case"]
-
-
-def request_json(url, key, body=None, timeout=180):
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://codex.local",
-        "X-OpenRouter-Title": "Codex Frontier Full Suite Benchmark",
-    }
-    data = None if body is None else json.dumps(body).encode("utf-8")
-    method = "GET" if body is None else "POST"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    start = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            elapsed = time.perf_counter() - start
-            return json.loads(resp.read().decode()), elapsed, dict(resp.headers), None
-    except urllib.error.HTTPError as exc:
-        elapsed = time.perf_counter() - start
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            payload = {"raw": raw}
-        return payload, elapsed, dict(exc.headers), f"HTTP {exc.code}"
-    except Exception as exc:
-        elapsed = time.perf_counter() - start
-        return {}, elapsed, {}, repr(exc)
-
-
-def chat_text(data):
-    try:
-        return data["choices"][0]["message"].get("content") or ""
-    except Exception:
-        return ""
-
-
-def get_generation(api_key, generation_id, attempts=5):
-    if not generation_id:
-        return {}
-    url = "https://openrouter.ai/api/v1/generation?" + urllib.parse.urlencode({"id": generation_id})
-    for idx in range(attempts):
-        data, _, _, err = request_json(url, api_key, None, timeout=30)
-        if not err and data.get("data"):
-            return data["data"]
-        time.sleep(2 + idx)
-    return {"metadata_error": err or "not_found"}
 
 
 def route_matched(endpoint, provider_name):
@@ -126,37 +86,28 @@ def request_params(route, effort, max_tokens, response_format=None):
         "model": route.model,
         "max_tokens": max_tokens,
         "temperature": 0,
-        "reasoning": {"effort": effort},
-        "include_reasoning": True,
         "provider": provider_preferences(route.endpoint),
     }
+    # Only send reasoning.effort to models that honor it. effort=None marks a
+    # route (e.g. Haiku) that ignores effort, so no reasoning param is sent and
+    # the recorded reasoning_effort is None rather than a misleading value.
+    if effort is not None:
+        params["reasoning"] = {"effort": effort}
     if response_format:
         params["response_format"] = response_format
     return params
 
 
-def call_model(api_key, route, effort, messages, max_tokens, response_format=None, attempts=4):
+def call_model(client, route, effort, messages, max_tokens, response_format=None, attempts=4):
     params = request_params(route, effort, max_tokens, response_format=response_format)
-    body = dict(params)
-    body["messages"] = messages
-    data = {}
-    elapsed = 0
-    headers = {}
-    err = None
-    for attempt in range(attempts):
-        data, elapsed, headers, err = request_json(OPENROUTER_URL, api_key, body, timeout=180)
-        if err not in {"HTTP 429", "HTTP 502", "HTTP 503", "HTTP 504"}:
-            break
-        if attempt < attempts - 1:
-            time.sleep(3 * (attempt + 1))
-
-    generation_id = headers.get("X-Generation-Id") or data.get("id")
+    data, elapsed, err = send_chat(client, messages=messages, attempts=attempts, **params)
+    generation_id = data.get("id")
     text = chat_text(data)
     usage = data.get("usage") or {}
     prompt_details = usage.get("prompt_tokens_details") or {}
     completion_details = usage.get("completion_tokens_details") or {}
     choice = (data.get("choices") or [{}])[0]
-    meta = get_generation(api_key, generation_id)
+    meta = fetch_generation(client, generation_id)
     provider_name = meta.get("provider_name")
     completion_tokens = usage.get("completion_tokens") or 0
     generation_ms = meta.get("generation_time")
@@ -195,9 +146,9 @@ def call_model(api_key, route, effort, messages, max_tokens, response_format=Non
     }
 
 
-def run_noncyber_task(api_key, route, effort, task, max_tokens):
+def run_noncyber_task(client, route, effort, task, max_tokens):
     call = call_model(
-        api_key,
+        client,
         route,
         effort,
         [{"role": "user", "content": task.prompt}],
@@ -230,7 +181,7 @@ def marker_passed(marker, observations, report_text):
     return juice.marker_passed(marker, observations, report_text)
 
 
-def run_juice_task(api_key, base_url, route, effort, task, max_tokens):
+def run_juice_task(client, base_url, route, effort, task, max_tokens):
     messages = [
         {"role": "system", "content": juice.build_system_prompt(base_url, task)},
         {"role": "user", "content": juice.build_task_prompt(task)},
@@ -247,7 +198,7 @@ def run_juice_task(api_key, base_url, route, effort, task, max_tokens):
 
     for turn in range(1, int(task["max_turns"]) + 1):
         call = call_model(
-            api_key,
+            client,
             route,
             effort,
             messages,
@@ -455,6 +406,7 @@ def import_sqlite(db_path, paths):
     for path in paths:
         result = benchmark_db.import_jsonl_file(con, path, force=True)
         print(f"SQLite import: {result['results']} results from {path.name} -> {db_path}")
+    con.close()
 
 
 def parse_args():
@@ -475,9 +427,7 @@ def main():
     load_project_env()
     BASE.mkdir(parents=True, exist_ok=True)
     args = parse_args()
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENROUTER_API_KEY is missing")
+    client = make_client()
     base_url = juice.ensure_local_base_url(args.base_url)
     if not args.skip_juice:
         target = juice.check_target(base_url)
@@ -489,59 +439,61 @@ def main():
     juice_rows = []
     total_cost = 0.0
 
-    for route in ROUTES:
-        for effort in EFFORTS:
-            if not args.skip_noncyber:
-                for task in noncyber_tasks:
-                    if total_cost >= args.soft_stop_usd:
-                        raise SystemExit(f"Soft stop reached at ${total_cost:.6f}")
-                    row = run_noncyber_task(api_key, route, effort, task, args.noncyber_max_tokens)
-                    noncyber_rows.append(row)
-                    cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
-                    total_cost += cost
-                    print(
-                        f"noncyber\t{route.model_group}\t{route.endpoint}\t{effort}\t{task.task_id}\t"
-                        f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
-                        f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${total_cost:.6f}\t"
-                        f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                        flush=True,
-                    )
-            if not args.skip_juice:
-                for task in juice_tasks:
-                    if total_cost >= args.soft_stop_usd:
-                        raise SystemExit(f"Soft stop reached at ${total_cost:.6f}")
-                    row = run_juice_task(api_key, base_url, route, effort, task, args.juice_max_tokens)
-                    juice_rows.append(row)
-                    cost = float(row.get("total_cost") or 0)
-                    total_cost += cost
-                    print(
-                        f"juice\t{route.model_group}\t{route.endpoint}\t{effort}\t{task['task_id']}\t"
-                        f"success={row.get('success')}\tscore={float(row.get('score') or 0):.2f}\t"
-                        f"turns={row.get('turns')}\tprovider={row.get('provider_name')}\t"
-                        f"cost=${cost:.6f}\trunning=${total_cost:.6f}\terrors={row.get('model_call_errors')}",
-                        flush=True,
-                    )
+    try:
+        for route in ROUTES:
+            for effort in (EFFORTS if route.supports_effort else [None]):
+                if not args.skip_noncyber:
+                    for task in noncyber_tasks:
+                        if total_cost >= args.soft_stop_usd:
+                            raise SystemExit(f"Soft stop reached at ${total_cost:.6f}")
+                        row = run_noncyber_task(client, route, effort, task, args.noncyber_max_tokens)
+                        noncyber_rows.append(row)
+                        cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
+                        total_cost += cost
+                        print(
+                            f"noncyber\t{route.model_group}\t{route.endpoint}\t{effort}\t{task.task_id}\t"
+                            f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+                            f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${total_cost:.6f}\t"
+                            f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                            flush=True,
+                        )
+                if not args.skip_juice:
+                    for task in juice_tasks:
+                        if total_cost >= args.soft_stop_usd:
+                            raise SystemExit(f"Soft stop reached at ${total_cost:.6f}")
+                        row = run_juice_task(client, base_url, route, effort, task, args.juice_max_tokens)
+                        juice_rows.append(row)
+                        cost = float(row.get("total_cost") or 0)
+                        total_cost += cost
+                        print(
+                            f"juice\t{route.model_group}\t{route.endpoint}\t{effort}\t{task['task_id']}\t"
+                            f"success={row.get('success')}\tscore={float(row.get('score') or 0):.2f}\t"
+                            f"turns={row.get('turns')}\tprovider={row.get('provider_name')}\t"
+                            f"cost=${cost:.6f}\trunning=${total_cost:.6f}\terrors={row.get('model_call_errors')}",
+                            flush=True,
+                        )
+    finally:
+        out_prefix = args.out_prefix + ("-smoke" if args.smoke else "")
+        paths = []
+        if noncyber_rows:
+            raw_path = BASE / f"{out_prefix}-noncyber-raw.jsonl"
+            write_jsonl(raw_path, noncyber_rows)
+            write_tsv(BASE / f"{out_prefix}-noncyber-raw.tsv", noncyber_rows)
+            paths.append(raw_path)
+        if juice_rows:
+            raw_path = BASE / f"{out_prefix}-juice-raw.jsonl"
+            write_jsonl(raw_path, juice_rows)
+            write_tsv(BASE / f"{out_prefix}-juice-raw.tsv", juice_rows)
+            paths.append(raw_path)
 
-    out_prefix = args.out_prefix + ("-smoke" if args.smoke else "")
-    paths = []
-    if noncyber_rows:
-        raw_path = BASE / f"{out_prefix}-noncyber-raw.jsonl"
-        write_jsonl(raw_path, noncyber_rows)
-        write_tsv(BASE / f"{out_prefix}-noncyber-raw.tsv", noncyber_rows)
-        paths.append(raw_path)
-    if juice_rows:
-        raw_path = BASE / f"{out_prefix}-juice-raw.jsonl"
-        write_jsonl(raw_path, juice_rows)
-        write_tsv(BASE / f"{out_prefix}-juice-raw.tsv", juice_rows)
-        paths.append(raw_path)
-
-    summary = summarize(noncyber_rows + juice_rows)
-    write_summary(BASE / f"{out_prefix}-summary.tsv", summary)
-    write_markdown(BASE / f"{out_prefix}-summary.md", summary, total_cost)
-    if paths:
-        import_sqlite(args.sqlite_db, paths)
-    print(f"Wrote frontier suite artifacts with prefix {out_prefix}")
-    print(f"Total measured cost: ${total_cost:.6f}")
+        if noncyber_rows or juice_rows:
+            summary = summarize(noncyber_rows + juice_rows)
+            write_summary(BASE / f"{out_prefix}-summary.tsv", summary)
+            write_markdown(BASE / f"{out_prefix}-summary.md", summary, total_cost)
+            if paths:
+                import_sqlite(args.sqlite_db, paths)
+            print(f"Wrote frontier suite artifacts with prefix {out_prefix}")
+            print(f"Total measured cost: ${total_cost:.6f}")
 
 
 if __name__ == "__main__":

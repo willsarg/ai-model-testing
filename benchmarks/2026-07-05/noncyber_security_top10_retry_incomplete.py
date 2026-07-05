@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing.openrouter_client import make_client
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -27,6 +28,7 @@ RETRY_RAW = BASE / "noncyber-security-top10-retry-raw.jsonl"
 MAX_TOKENS = 4096
 MAX_RETRIES = 3
 RETRY_BACKOFF_SEC = 12
+SOFT_STOP_USD = 5.0
 
 
 def read_jsonl(path):
@@ -70,12 +72,12 @@ def append_jsonl(path, row):
         f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
-def call_with_retries(api_key, original):
+def call_with_retries(client, original):
     task = TASK_BY_ID[original["task_id"]]
     last = None
     for attempt in range(1, MAX_RETRIES + 1):
         row = provider_bench.call_route(
-            api_key,
+            client,
             original["model_group"],
             original["requested_model"],
             original["endpoint"],
@@ -143,6 +145,7 @@ def import_sqlite(db_path, paths):
         if path.exists():
             result = benchmark_db.import_jsonl_file(con, path, force=True)
             print(f"SQLite import: {result['results']} results from {path.name} -> {db_path}")
+    con.close()
 
 
 def main():
@@ -151,9 +154,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH), help="SQLite benchmark corpus path.")
     args = parser.parse_args()
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENROUTER_API_KEY is missing")
+    client = make_client()
     if not FIRST_PASS.exists():
         raise SystemExit(f"Missing first-pass file: {FIRST_PASS}")
 
@@ -172,14 +173,19 @@ def main():
     print(f"Existing retry rows: {len(retry_rows)}")
     print(f"Incomplete route/task rows needing retry: {len(to_retry)}")
 
+    retry_spend = 0.0
     for row in to_retry:
+        if retry_spend >= SOFT_STOP_USD:
+            print(f"Soft stop reached: ${retry_spend:.4f}; stopping retries and finalizing.", flush=True)
+            break
         key = row_key(row)
         if key in attempted_retry_keys and is_complete(row):
             continue
-        result = call_with_retries(api_key, row)
+        result = call_with_retries(client, row)
         retry_rows.append(result)
         attempted_retry_keys.add(key)
         cost = float(result.get("cost") or result.get("total_cost_meta") or 0)
+        retry_spend += cost
         print(
             f"{result['model_group']}\t{result['endpoint']}\t{result['task_id']}\t"
             f"score={float(result.get('score') or 0):.2f}\tfinish={result.get('finish_reason')}\t"

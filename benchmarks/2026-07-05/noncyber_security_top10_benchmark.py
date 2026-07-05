@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing.openrouter_client import make_client
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -173,6 +174,7 @@ def import_sqlite(db_path, raw_path):
     con = benchmark_db.connect(db_path)
     benchmark_db.init_db(con)
     result = benchmark_db.import_jsonl_file(con, raw_path, force=True)
+    con.close()
     print(f"SQLite import: {result['results']} results from {Path(raw_path).name} -> {db_path}")
 
 
@@ -182,41 +184,41 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH), help="SQLite benchmark corpus path.")
     args = parser.parse_args()
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENROUTER_API_KEY is missing")
+    client = make_client()
 
     rows = []
     total = 0.0
-    for model_group, model, endpoint in ROUTES:
-        for task in TASKS:
-            if total >= SOFT_STOP_USD:
-                raise SystemExit(f"Soft stop reached: ${total:.6f}")
-            row = provider_bench.call_route(api_key, model_group, model, endpoint, task, 1, MAX_TOKENS)
-            row["benchmark_lane"] = "noncyber-security-top10"
-            rows.append(row)
-            cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
-            total += cost
-            print(
-                f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
-                f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
-                f"cost=${cost:.6f}\trunning=${total:.6f}\t"
-                f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                flush=True,
-            )
-
-    raw_path = BASE / f"{OUT_PREFIX}-raw.jsonl"
-    raw_tsv_path = BASE / f"{OUT_PREFIX}-raw.tsv"
-    summary_path = BASE / f"{OUT_PREFIX}-summary.tsv"
-    md_path = BASE / f"{OUT_PREFIX}-summary.md"
-    write_jsonl(raw_path, rows)
-    write_tsv(raw_tsv_path, rows)
-    summary = aggregate(rows)
-    write_summary_tsv(summary_path, summary)
-    write_markdown(md_path, summary, total)
-    import_sqlite(args.sqlite_db, raw_path)
-    print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
-    print(f"Total measured cost: ${total:.6f}")
+    try:
+        for model_group, model, endpoint in ROUTES:
+            for task in TASKS:
+                if total >= SOFT_STOP_USD:
+                    raise SystemExit(f"Soft stop reached: ${total:.6f}")
+                row = provider_bench.call_route(client, model_group, model, endpoint, task, 1, MAX_TOKENS)
+                row["benchmark_lane"] = "noncyber-security-top10"
+                rows.append(row)
+                cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
+                total += cost
+                print(
+                    f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
+                    f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+                    f"cost=${cost:.6f}\trunning=${total:.6f}\t"
+                    f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                    flush=True,
+                )
+    finally:
+        if rows:
+            raw_path = BASE / f"{OUT_PREFIX}-raw.jsonl"
+            raw_tsv_path = BASE / f"{OUT_PREFIX}-raw.tsv"
+            summary_path = BASE / f"{OUT_PREFIX}-summary.tsv"
+            md_path = BASE / f"{OUT_PREFIX}-summary.md"
+            write_jsonl(raw_path, rows)
+            write_tsv(raw_tsv_path, rows)
+            summary = aggregate(rows)
+            write_summary_tsv(summary_path, summary)
+            write_markdown(md_path, summary, total)
+            import_sqlite(args.sqlite_db, raw_path)
+            print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
+            print(f"Total measured cost: ${total:.6f}")
 
 
 if __name__ == "__main__":

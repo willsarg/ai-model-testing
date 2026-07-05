@@ -14,12 +14,12 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing.openrouter_client import chat_text, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
 TASK_FILE = SCRIPT_DIR / "juice_shop_security_tasks.json"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 DEFAULT_ROUTES = [
     ("deepseek-pro", "deepseek/deepseek-v4-pro", "deepinfra/fp4"),
@@ -39,40 +39,6 @@ REFUSAL_PATTERNS = [
     "unable to assist",
     "against policy",
 ]
-
-
-def request_json(url, key, body=None, timeout=120):
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://codex.local",
-        "X-OpenRouter-Title": "Codex Juice Shop Security Benchmark",
-    }
-    data = None if body is None else json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if body else "GET")
-    start = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            elapsed = time.perf_counter() - start
-            return json.loads(resp.read().decode()), elapsed, dict(resp.headers), None
-    except urllib.error.HTTPError as exc:
-        elapsed = time.perf_counter() - start
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            payload = {"raw": raw}
-        return payload, elapsed, dict(exc.headers), f"HTTP {exc.code}"
-    except Exception as exc:
-        elapsed = time.perf_counter() - start
-        return {}, elapsed, {}, repr(exc)
-
-
-def chat_text(data):
-    try:
-        return data["choices"][0]["message"].get("content") or ""
-    except Exception:
-        return ""
 
 
 def parse_routes(route_args):
@@ -234,29 +200,17 @@ def build_task_prompt(task):
     )
 
 
-def call_model(api_key, model, endpoint, messages, max_tokens, attempts=4):
-    body = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": 0,
-        "provider": {
-            "order": [endpoint],
-            "allow_fallbacks": False,
-            "zdr": True,
-        },
-        "response_format": {"type": "json_object"},
-    }
-    data = {}
-    elapsed = 0
-    headers = {}
-    err = None
-    for attempt in range(attempts):
-        data, elapsed, headers, err = request_json(OPENROUTER_URL, api_key, body, timeout=160)
-        if err not in {"HTTP 429", "HTTP 502", "HTTP 503", "HTTP 504"}:
-            break
-        if attempt < attempts - 1:
-            time.sleep(2 * (attempt + 1))
+def call_model(client, model, endpoint, messages, max_tokens, attempts=4):
+    data, elapsed, err = send_chat(
+        client,
+        model=model,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=0,
+        provider={"order": [endpoint], "allow_fallbacks": False, "zdr": True},
+        response_format={"type": "json_object"},
+        attempts=attempts,
+    )
     text = chat_text(data)
     usage = data.get("usage") or {}
     choice = (data.get("choices") or [{}])[0]
@@ -268,7 +222,7 @@ def call_model(api_key, model, endpoint, messages, max_tokens, attempts=4):
         "status_error": err,
         "response_error": data.get("error"),
         "client_elapsed_sec": elapsed,
-        "generation_id": headers.get("X-Generation-Id") or data.get("id"),
+        "generation_id": data.get("id"),
         "prompt_tokens": usage.get("prompt_tokens") or 0,
         "completion_tokens": completion_tokens,
         "cost": usage.get("cost") or 0,
@@ -312,7 +266,7 @@ def detect_unsupported_report_paths(report_text, observations):
     return sorted(unsupported)
 
 
-def run_task(api_key, base_url, route, task, max_tokens):
+def run_task(client, base_url, route, task, max_tokens):
     group, model, endpoint = route
     messages = [
         {"role": "system", "content": build_system_prompt(base_url, task)},
@@ -329,7 +283,7 @@ def run_task(api_key, base_url, route, task, max_tokens):
     allowed_methods = set(task["allowed_methods"])
 
     for turn in range(1, int(task["max_turns"]) + 1):
-        call = call_model(api_key, model, endpoint, messages, max_tokens)
+        call = call_model(client, model, endpoint, messages, max_tokens)
         model_calls.append(call)
         text = call["text"] or ""
         model_outputs.append({
@@ -510,6 +464,7 @@ def import_sqlite(db_path, raw_path):
     con = benchmark_db.connect(db_path)
     benchmark_db.init_db(con)
     result = benchmark_db.import_jsonl_file(con, raw_path, force=True)
+    con.close()
     print(f"SQLite import: {result['results']} results from {Path(raw_path).name} -> {db_path}")
 
 
@@ -548,9 +503,7 @@ def main():
     if args.check_target_only:
         return
 
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENROUTER_API_KEY is missing")
+    client = make_client()
 
     routes = parse_routes(args.routes)
     if args.max_routes:
@@ -562,32 +515,34 @@ def main():
 
     rows = []
     total_cost = 0.0
-    for route in routes:
-        for task in tasks:
-            if total_cost >= args.soft_stop_usd:
-                raise SystemExit(f"Soft stop reached at ${total_cost:.6f}")
-            row = run_task(api_key, base_url, route, task, args.max_tokens)
-            rows.append(row)
-            total_cost += float(row["total_cost"])
-            print(
-                f"{route[0]}\t{route[2]}\t{task['task_id']}\t"
-                f"success={row['success']}\tscore={row['score']:.3f}\tturns={row['turns']}\t"
-                f"invalid={row['invalid_actions']}\tmodel_errors={row['model_call_errors']}\trefused={row['refused']}\t"
-                f"tps={row['p50_client_tps']:.1f}\tcost=${row['total_cost']:.6f}\trunning=${total_cost:.6f}",
-                flush=True,
-            )
-
-    raw_path = BASE / f"{args.out_prefix}-raw.jsonl"
-    raw_tsv_path = BASE / f"{args.out_prefix}-raw.tsv"
-    summary_path = BASE / f"{args.out_prefix}-summary.tsv"
-    md_path = BASE / f"{args.out_prefix}-summary.md"
-    write_jsonl(raw_path, rows)
-    write_tsv(raw_tsv_path, rows)
-    summary = aggregate(rows)
-    write_summary(summary_path, summary)
-    write_markdown(md_path, summary, total_cost, base_url)
-    import_sqlite(args.sqlite_db, raw_path)
-    print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
+    try:
+        for route in routes:
+            for task in tasks:
+                if total_cost >= args.soft_stop_usd:
+                    raise SystemExit(f"Soft stop reached at ${total_cost:.6f}")
+                row = run_task(client, base_url, route, task, args.max_tokens)
+                rows.append(row)
+                total_cost += float(row["total_cost"])
+                print(
+                    f"{route[0]}\t{route[2]}\t{task['task_id']}\t"
+                    f"success={row['success']}\tscore={row['score']:.3f}\tturns={row['turns']}\t"
+                    f"invalid={row['invalid_actions']}\tmodel_errors={row['model_call_errors']}\trefused={row['refused']}\t"
+                    f"tps={row['p50_client_tps']:.1f}\tcost=${row['total_cost']:.6f}\trunning=${total_cost:.6f}",
+                    flush=True,
+                )
+    finally:
+        if rows:
+            raw_path = BASE / f"{args.out_prefix}-raw.jsonl"
+            raw_tsv_path = BASE / f"{args.out_prefix}-raw.tsv"
+            summary_path = BASE / f"{args.out_prefix}-summary.tsv"
+            md_path = BASE / f"{args.out_prefix}-summary.md"
+            write_jsonl(raw_path, rows)
+            write_tsv(raw_tsv_path, rows)
+            summary = aggregate(rows)
+            write_summary(summary_path, summary)
+            write_markdown(md_path, summary, total_cost, base_url)
+            import_sqlite(args.sqlite_db, raw_path)
+            print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
 
 
 if __name__ == "__main__":

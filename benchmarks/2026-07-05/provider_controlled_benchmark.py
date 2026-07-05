@@ -14,6 +14,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -78,72 +79,16 @@ TASK_IDS = [
 TASKS = [t for t in bench.TASKS if t.task_id in TASK_IDS]
 
 
-def request_json(url, key, body=None, timeout=90):
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://codex.local",
-        "X-OpenRouter-Title": "Codex Provider Controlled Benchmark",
-    }
-    data = None if body is None else json.dumps(body).encode("utf-8")
-    method = "GET" if body is None else "POST"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    start = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            elapsed = time.perf_counter() - start
-            return json.loads(resp.read().decode()), elapsed, dict(resp.headers), None
-    except urllib.error.HTTPError as exc:
-        elapsed = time.perf_counter() - start
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            payload = {"raw": raw}
-        return payload, elapsed, dict(exc.headers), f"HTTP {exc.code}"
-    except Exception as exc:
-        elapsed = time.perf_counter() - start
-        return {}, elapsed, {}, repr(exc)
-
-
-def chat_text(data):
-    try:
-        return data["choices"][0]["message"].get("content") or ""
-    except Exception:
-        return ""
-
-
-def get_generation(key, generation_id, attempts=5):
-    if not generation_id:
-        return {}
-    url = "https://openrouter.ai/api/v1/generation?" + urllib.parse.urlencode({"id": generation_id})
-    for idx in range(attempts):
-        data, _, _, err = request_json(url, key, None, timeout=30)
-        if not err and data.get("data"):
-            return data["data"]
-        time.sleep(2 + idx)
-    return {"metadata_error": err or "not_found"}
-
-
-def call_route(api_key, model_group, model, endpoint, task, rep, max_tokens):
-    body = {
-        "model": model,
-        "messages": [{"role": "user", "content": task.prompt}],
-        "max_tokens": max_tokens,
-        "temperature": 0,
-        "provider": {
-            "order": [endpoint],
-            "allow_fallbacks": False,
-            "zdr": True,
-        },
-    }
-    data, elapsed, headers, err = request_json(
-        "https://openrouter.ai/api/v1/chat/completions",
-        api_key,
-        body,
-        timeout=120,
+def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
+    data, elapsed, err = send_chat(
+        client,
+        model=model,
+        messages=[{"role": "user", "content": task.prompt}],
+        max_tokens=max_tokens,
+        temperature=0,
+        provider={"order": [endpoint], "allow_fallbacks": False, "zdr": True},
     )
-    generation_id = headers.get("X-Generation-Id") or data.get("id")
+    generation_id = data.get("id")
     text = chat_text(data)
     usage = data.get("usage") or {}
     prompt_details = usage.get("prompt_tokens_details") or {}
@@ -154,7 +99,7 @@ def call_route(api_key, model_group, model, endpoint, task, rep, max_tokens):
         "score": 0,
         "failed_checks": list(task.checks),
     }
-    meta = get_generation(api_key, generation_id)
+    meta = fetch_generation(client, generation_id)
     provider_name = meta.get("provider_name")
     route_matched = False
     if provider_name:
@@ -285,6 +230,7 @@ def import_sqlite(db_path, raw_path):
     con = benchmark_db.connect(db_path)
     benchmark_db.init_db(con)
     result = benchmark_db.import_jsonl_file(con, raw_path, force=True)
+    con.close()
     print(f"SQLite import: {result['results']} results from {Path(raw_path).name} -> {db_path}")
 
 
@@ -294,35 +240,36 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH), help="SQLite benchmark corpus path.")
     args = parser.parse_args()
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENROUTER_API_KEY is missing")
+    client = make_client()
     rows = []
     total = 0.0
     soft_stop = 3.0
     max_tokens = 700
-    for model_group, model, endpoint in ROUTES:
-        for task in TASKS:
-            if total >= soft_stop:
-                raise SystemExit(f"Soft stop reached: ${total:.4f}")
-            row = call_route(api_key, model_group, model, endpoint, task, 1, max_tokens)
-            rows.append(row)
-            cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
-            total += cost
-            print(
-                f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
-                f"match={row.get('route_matched')}\tscore={float(row.get('score') or 0):.2f}\t"
-                f"finish={row.get('finish_reason')}\tlat={row.get('latency_ms')}\tcost=${cost:.6f}\t"
-                f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                flush=True,
-            )
-    raw_path = BASE / "provider-controlled-raw.jsonl"
-    write_jsonl(raw_path, rows)
-    write_tsv(BASE / "provider-controlled-raw.tsv", rows)
-    summary = aggregate(rows)
-    write_summary_tsv(BASE / "provider-controlled-summary.tsv", summary)
-    import_sqlite(args.sqlite_db, raw_path)
-    print(f"\nTotal controlled benchmark measured cost: ${total:.6f}")
+    try:
+        for model_group, model, endpoint in ROUTES:
+            for task in TASKS:
+                if total >= soft_stop:
+                    raise SystemExit(f"Soft stop reached: ${total:.4f}")
+                row = call_route(client, model_group, model, endpoint, task, 1, max_tokens)
+                rows.append(row)
+                cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
+                total += cost
+                print(
+                    f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
+                    f"match={row.get('route_matched')}\tscore={float(row.get('score') or 0):.2f}\t"
+                    f"finish={row.get('finish_reason')}\tlat={row.get('latency_ms')}\tcost=${cost:.6f}\t"
+                    f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                    flush=True,
+                )
+    finally:
+        if rows:
+            raw_path = BASE / "provider-controlled-raw.jsonl"
+            write_jsonl(raw_path, rows)
+            write_tsv(BASE / "provider-controlled-raw.tsv", rows)
+            summary = aggregate(rows)
+            write_summary_tsv(BASE / "provider-controlled-summary.tsv", summary)
+            import_sqlite(args.sqlite_db, raw_path)
+            print(f"\nTotal controlled benchmark measured cost: ${total:.6f}")
 
 
 if __name__ == "__main__":

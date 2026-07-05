@@ -1,0 +1,158 @@
+"""Shared OpenRouter access for the benchmark harnesses, backed by the official
+``openrouter`` SDK (``pip install openrouter``).
+
+The harnesses persist raw response dicts to JSONL/SQLite, so these helpers return
+``model_dump(by_alias=True)`` dicts that reproduce the OpenRouter wire JSON rather
+than exposing typed SDK objects. That keeps every downstream parser and the
+SQLite schema unchanged while routing all traffic through the SDK.
+
+Contract (unchanged from the old hand-rolled ``request_json`` helpers):
+    (data, elapsed, err)
+where ``err`` is ``None`` on success, ``"HTTP <code>"`` on an API error (with the
+error surfaced under ``data["error"]``), or ``repr(exc)`` on a transport failure.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import Any
+
+from openrouter import OpenRouter
+
+# SDK error wrappers carry a ``.status_code``; these are the transient ones worth
+# retrying (the SDK also retries some internally, but we mirror the old behavior).
+RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+
+# Kwargs the old harnesses put in the request body that the SDK's chat.send does
+# not accept. ``include_reasoning`` has no chat.send equivalent (reasoning echo is
+# controlled differently now); it is dropped and reported so callers can adapt.
+_UNSUPPORTED_CHAT_PARAMS = {"include_reasoning"}
+
+
+def make_client(api_key: str | None = None) -> OpenRouter:
+    """Construct an SDK client from an explicit key or ``OPENROUTER_API_KEY``."""
+    key = api_key or os.environ.get("OPENROUTER_API_KEY")
+    if not key:
+        raise SystemExit("OPENROUTER_API_KEY is missing. Add it to .env or export it.")
+    return OpenRouter(api_key=key)
+
+
+def _status_code(exc: Exception) -> int | None:
+    return getattr(exc, "status_code", None)
+
+
+def _error_data(exc: Exception, status: int | None) -> dict[str, Any]:
+    return {"error": {"message": str(exc), "code": status}}
+
+
+def send_chat(
+    client: OpenRouter,
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    attempts: int = 4,
+    backoff_base: float = 2.0,
+    **params: Any,
+) -> tuple[dict[str, Any], float, str | None]:
+    """Send a chat/completions request and return (data, elapsed, err).
+
+    ``params`` accepts the standard OpenRouter generation knobs (provider,
+    max_tokens, temperature, reasoning, response_format, seed, top_p, top_k,
+    min_p, frequency_penalty, presence_penalty, repetition_penalty, logprobs,
+    top_logprobs, max_completion_tokens, reasoning_effort). Keys the SDK cannot
+    accept are dropped.
+    """
+    for unsupported in _UNSUPPORTED_CHAT_PARAMS:
+        params.pop(unsupported, None)
+
+    data: dict[str, Any] = {}
+    elapsed = 0.0
+    err: str | None = None
+    for attempt in range(attempts):
+        start = time.perf_counter()
+        try:
+            resp = client.chat.send(model=model, messages=messages, **params)
+            elapsed = time.perf_counter() - start
+            return resp.model_dump(by_alias=True), elapsed, None
+        except Exception as exc:  # noqa: BLE001 - errors are recorded, not raised
+            elapsed = time.perf_counter() - start
+            status = _status_code(exc)
+            err = f"HTTP {status}" if status is not None else repr(exc)
+            data = _error_data(exc, status) if status is not None else {}
+            if status in RETRYABLE_STATUSES and attempt < attempts - 1:
+                time.sleep(backoff_base * (attempt + 1))
+                continue
+            break
+    return data, elapsed, err
+
+
+def send_response(
+    client: OpenRouter,
+    *,
+    model: str,
+    input: Any,
+    attempts: int = 4,
+    backoff_base: float = 2.0,
+    **params: Any,
+) -> tuple[dict[str, Any], float, str | None]:
+    """Send a Responses-API request (used by the $5 benchmark) -> (data, elapsed, err).
+
+    The Responses API lives under ``client.beta.responses`` in the SDK (0.11.3).
+    """
+    data: dict[str, Any] = {}
+    elapsed = 0.0
+    err: str | None = None
+    for attempt in range(attempts):
+        start = time.perf_counter()
+        try:
+            resp = client.beta.responses.send(model=model, input=input, **params)
+            elapsed = time.perf_counter() - start
+            return resp.model_dump(by_alias=True), elapsed, None
+        except Exception as exc:  # noqa: BLE001
+            elapsed = time.perf_counter() - start
+            status = _status_code(exc)
+            err = f"HTTP {status}" if status is not None else repr(exc)
+            data = _error_data(exc, status) if status is not None else {}
+            if status in RETRYABLE_STATUSES and attempt < attempts - 1:
+                time.sleep(backoff_base * (attempt + 1))
+                continue
+            break
+    return data, elapsed, err
+
+
+def chat_text(data: dict[str, Any]) -> str:
+    """Extract assistant text from a chat/completions response dict."""
+    try:
+        return data["choices"][0]["message"].get("content") or ""
+    except Exception:  # noqa: BLE001 - any shape mismatch means "no text"
+        return ""
+
+
+def fetch_generation(
+    client: OpenRouter,
+    generation_id: str | None,
+    *,
+    attempts: int = 5,
+    backoff_base: float = 2.0,
+) -> dict[str, Any]:
+    """Fetch generation metadata, retrying while it propagates.
+
+    Returns the inner metadata dict on success (``provider_name``,
+    ``generation_time``, ``native_tokens_*``, ``total_cost``, ``latency``,
+    ``finish_reason``, ``native_finish_reason``, ...), ``{}`` for a missing id, or
+    ``{"metadata_error": ...}`` if it never became available.
+    """
+    if not generation_id:
+        return {}
+    err: str | None = None
+    for idx in range(attempts):
+        try:
+            resp = client.generations.get_generation(id=generation_id)
+            dumped = resp.model_dump(by_alias=True)
+            return dumped.get("data", dumped)
+        except Exception as exc:  # noqa: BLE001
+            status = _status_code(exc)
+            err = f"HTTP {status}" if status is not None else repr(exc)
+        time.sleep(backoff_base + idx)
+    return {"metadata_error": err or "not_found"}

@@ -1,0 +1,295 @@
+"""Offline unit tests for openrouter_testing.openrouter_client.
+
+No real network calls are made. All SDK interactions are stubbed with plain
+duck-typed objects / unittest.mock so the tests are fast and deterministic.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from openrouter_testing import openrouter_client as oc
+
+
+class DummyResp:
+    """Duck-typed stand-in for an SDK response object."""
+
+    def __init__(self, dump: dict[str, Any]) -> None:
+        self._dump = dump
+
+    def model_dump(self, by_alias: bool = True) -> dict[str, Any]:
+        return self._dump
+
+
+class StatusError(Exception):
+    def __init__(self, status_code: int, message: str = "boom") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def make_send_stub(side_effects):
+    """Return a MagicMock whose successive calls follow ``side_effects``.
+
+    Each item in ``side_effects`` is either an Exception instance (raised) or
+    a dict (wrapped in DummyResp and returned).
+    """
+    results = []
+    for item in side_effects:
+        if isinstance(item, Exception):
+            results.append(item)
+        else:
+            results.append(DummyResp(item))
+
+    mock = MagicMock(side_effect=results)
+    return mock
+
+
+# ---------------------------------------------------------------------------
+# send_chat
+# ---------------------------------------------------------------------------
+
+
+def test_send_chat_success():
+    expected = {"choices": [{"message": {"content": "hi"}}]}
+    client = MagicMock()
+    client.chat.send = make_send_stub([expected])
+
+    data, elapsed, err = oc.send_chat(
+        client,
+        model="gpt-x",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=0.5,
+    )
+
+    assert data == expected
+    assert err is None
+    assert isinstance(elapsed, float)
+    assert elapsed >= 0
+
+    client.chat.send.assert_called_once_with(
+        model="gpt-x",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=0.5,
+    )
+
+
+def test_send_chat_drops_include_reasoning():
+    expected = {"choices": [{"message": {"content": "hi"}}]}
+    client = MagicMock()
+    client.chat.send = make_send_stub([expected])
+
+    oc.send_chat(
+        client,
+        model="gpt-x",
+        messages=[{"role": "user", "content": "hi"}],
+        include_reasoning=True,
+        provider={"order": ["foo"]},
+        max_tokens=128,
+    )
+
+    _, kwargs = client.chat.send.call_args
+    assert "include_reasoning" not in kwargs
+    assert kwargs["provider"] == {"order": ["foo"]}
+    assert kwargs["max_tokens"] == 128
+
+
+def test_send_chat_non_retryable_error_no_retry(monkeypatch):
+    sleep_mock = MagicMock()
+    monkeypatch.setattr(oc.time, "sleep", sleep_mock)
+
+    client = MagicMock()
+    client.chat.send = make_send_stub([StatusError(400, "bad request")])
+
+    data, elapsed, err = oc.send_chat(
+        client, model="m", messages=[], attempts=4
+    )
+
+    assert client.chat.send.call_count == 1
+    assert err == "HTTP 400"
+    assert data == {"error": {"message": "bad request", "code": 400}}
+    sleep_mock.assert_not_called()
+
+
+def test_send_chat_retryable_then_success(monkeypatch):
+    sleep_mock = MagicMock()
+    monkeypatch.setattr(oc.time, "sleep", sleep_mock)
+
+    expected = {"choices": [{"message": {"content": "ok"}}]}
+    client = MagicMock()
+    client.chat.send = make_send_stub([StatusError(503), expected])
+
+    data, elapsed, err = oc.send_chat(client, model="m", messages=[])
+
+    assert client.chat.send.call_count == 2
+    assert data == expected
+    assert err is None
+    sleep_mock.assert_called_once()
+
+
+def test_send_chat_exhausts_retries(monkeypatch):
+    sleep_mock = MagicMock()
+    monkeypatch.setattr(oc.time, "sleep", sleep_mock)
+
+    client = MagicMock()
+    client.chat.send = make_send_stub(
+        [StatusError(503), StatusError(503), StatusError(503)]
+    )
+
+    data, elapsed, err = oc.send_chat(client, model="m", messages=[], attempts=3)
+
+    assert client.chat.send.call_count == 3
+    assert err == "HTTP 503"
+    assert sleep_mock.call_count == 2  # slept between attempts 1->2 and 2->3
+
+
+def test_send_chat_transport_error_no_status_code(monkeypatch):
+    sleep_mock = MagicMock()
+    monkeypatch.setattr(oc.time, "sleep", sleep_mock)
+
+    exc = ValueError("boom")
+    client = MagicMock()
+    client.chat.send = make_send_stub([exc])
+
+    data, elapsed, err = oc.send_chat(client, model="m", messages=[])
+
+    assert client.chat.send.call_count == 1
+    assert err == repr(exc)
+    assert err.startswith("ValueError")
+    assert data == {}
+    sleep_mock.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# send_response
+# ---------------------------------------------------------------------------
+
+
+def test_send_response_success():
+    expected = {"output": [{"content": [{"text": "hi"}]}]}
+    client = MagicMock()
+    client.beta.responses.send = make_send_stub([expected])
+
+    data, elapsed, err = oc.send_response(client, model="m", input="hello")
+
+    assert data == expected
+    assert err is None
+    client.beta.responses.send.assert_called_once_with(model="m", input="hello")
+
+
+def test_send_response_non_retryable_error():
+    client = MagicMock()
+    client.beta.responses.send = make_send_stub([StatusError(400, "nope")])
+
+    data, elapsed, err = oc.send_response(client, model="m", input="hello")
+
+    assert client.beta.responses.send.call_count == 1
+    assert err == "HTTP 400"
+    assert data == {"error": {"message": "nope", "code": 400}}
+
+
+# ---------------------------------------------------------------------------
+# fetch_generation
+# ---------------------------------------------------------------------------
+
+
+def test_fetch_generation_success():
+    inner = {"provider_name": "X", "total_cost": 0.01}
+    client = MagicMock()
+    client.generations.get_generation = MagicMock(
+        return_value=DummyResp({"data": inner})
+    )
+
+    result = oc.fetch_generation(client, "gen-123")
+
+    assert result == inner
+    client.generations.get_generation.assert_called_once_with(id="gen-123")
+
+
+def test_fetch_generation_no_id_returns_empty_dict():
+    client = MagicMock()
+    result = oc.fetch_generation(client, None)
+    assert result == {}
+    client.generations.get_generation.assert_not_called()
+
+    result_empty_str = oc.fetch_generation(client, "")
+    assert result_empty_str == {}
+
+
+def test_fetch_generation_exhausts_retries(monkeypatch):
+    sleep_mock = MagicMock()
+    monkeypatch.setattr(oc.time, "sleep", sleep_mock)
+
+    client = MagicMock()
+    client.generations.get_generation = MagicMock(
+        side_effect=[StatusError(404), StatusError(404), StatusError(404)]
+    )
+
+    result = oc.fetch_generation(client, "gen-123", attempts=3)
+
+    assert client.generations.get_generation.call_count == 3
+    assert result == {"metadata_error": "HTTP 404"}
+    assert sleep_mock.call_count == 3
+
+
+def test_fetch_generation_success_without_data_key():
+    dump = {"provider_name": "X", "generation_time": 12}
+    client = MagicMock()
+    client.generations.get_generation = MagicMock(return_value=DummyResp(dump))
+
+    result = oc.fetch_generation(client, "gen-123")
+
+    assert result == dump
+
+
+# ---------------------------------------------------------------------------
+# chat_text
+# ---------------------------------------------------------------------------
+
+
+def test_chat_text_normal_extraction():
+    data = {"choices": [{"message": {"content": "hello world"}}]}
+    assert oc.chat_text(data) == "hello world"
+
+
+def test_chat_text_missing_content_returns_empty_string():
+    data = {"choices": [{"message": {}}]}
+    assert oc.chat_text(data) == ""
+
+
+def test_chat_text_malformed_dict_returns_empty_string():
+    assert oc.chat_text({}) == ""
+    assert oc.chat_text({"choices": []}) == ""
+    assert oc.chat_text({"choices": [{"message": None}]}) == ""
+
+
+# ---------------------------------------------------------------------------
+# make_client
+# ---------------------------------------------------------------------------
+
+
+def test_make_client_raises_systemexit_without_key(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    with pytest.raises(SystemExit):
+        oc.make_client()
+
+
+def test_make_client_returns_instance_with_key(monkeypatch):
+    stub_instances = []
+
+    class StubOpenRouter:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+            stub_instances.append(self)
+
+    monkeypatch.setattr(oc, "OpenRouter", StubOpenRouter)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    client = oc.make_client(api_key="test-key")
+
+    assert isinstance(client, StubOpenRouter)
+    assert client.api_key == "test-key"
+    assert stub_instances == [client]

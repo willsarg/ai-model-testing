@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -19,6 +20,35 @@ from typing import Any, Iterable
 SCHEMA_VERSION = 1
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "model-results.sqlite"
+
+
+class UnclassifiedArtifactWarning(UserWarning):
+    """Emitted when an artifact filename matches no known benchmark family and
+    classification has to fall back to a filename-stem heuristic. This makes an
+    otherwise-silent guess visible (e.g. after a file is renamed)."""
+
+
+# Filename prefixes for the benchmark families this repo produces. A file whose
+# name starts with none of these has no explicit classification rule, so lane /
+# experiment inference falls back to a stem heuristic and warns.
+KNOWN_ARTIFACT_PREFIXES = (
+    "juice-shop-security",
+    "noncyber-security-top10",
+    "provider-controlled",
+    "frontier-full-suite",
+    "deepseek-flash-param",
+    "raw-results",
+)
+
+
+def _warn_unclassified(kind: str, path: Path) -> None:
+    if not path.name.startswith(KNOWN_ARTIFACT_PREFIXES):
+        warnings.warn(
+            f"No explicit {kind} rule for artifact {path.name!r}; "
+            f"falling back to a filename-stem guess.",
+            UnclassifiedArtifactWarning,
+            stacklevel=2,
+        )
 
 
 def utc_now() -> str:
@@ -306,6 +336,7 @@ def infer_experiment_name(path: Path, row: dict[str, Any] | None = None) -> str:
     lane = (row or {}).get("benchmark_lane")
     if lane:
         return str(lane)
+    _warn_unclassified("experiment name", path)
     return path.stem.replace("-raw", "")
 
 
@@ -323,6 +354,7 @@ def infer_benchmark_lane(path: Path, row: dict[str, Any]) -> str:
         return "provider-controlled"
     if row.get("benchmark_lane"):
         return str(row["benchmark_lane"])
+    _warn_unclassified("benchmark lane", path)
     return path.stem.replace("-raw", "")
 
 
