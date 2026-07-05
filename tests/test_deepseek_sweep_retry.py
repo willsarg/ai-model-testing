@@ -8,6 +8,8 @@ never called.
 """
 
 import importlib.util
+import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -62,3 +64,114 @@ def test_malformed_http_status_defaults_to_retry_worthy(mod):
 def test_non_http_transport_error_is_retry_worthy(mod):
     assert mod.is_retry_worthy("TimeoutError('timed out')") is True
     assert mod.is_retry_worthy("ConnectionResetError()") is True
+
+
+# ---------------------------------------------------------------------------
+# is_row_done -- decides whether a resumed run treats a row as "no further
+# work needed" (True) or re-attempts it (False). This is what makes resume
+# retry previously-failed-with-429 jobs instead of skipping them forever.
+# ---------------------------------------------------------------------------
+
+
+def test_successful_row_is_done(mod):
+    assert mod.is_row_done({"status_error": None, "score": 1.0}) is True
+
+
+def test_row_with_no_status_error_key_is_done(mod):
+    assert mod.is_row_done({"score": 1.0}) is True
+
+
+def test_retry_worthy_failure_is_not_done(mod):
+    assert mod.is_row_done({"status_error": "HTTP 429"}) is False
+    assert mod.is_row_done({"status_error": "HTTP 503"}) is False
+
+
+def test_non_retryable_failure_is_done(mod):
+    # A 404/400/etc will fail identically forever -- resume should not retry it.
+    assert mod.is_row_done({"status_error": "HTTP 404"}) is True
+    assert mod.is_row_done({"status_error": "HTTP 400"}) is True
+
+
+# ---------------------------------------------------------------------------
+# Cross-invocation resume: a SECOND, separate run against the same output
+# files should re-attempt only jobs that previously failed with a
+# retry-worthy error, and skip both successes and non-retryable failures.
+# This is an end-to-end check of main() itself (stubbed run_job, no network),
+# not just the is_row_done/is_retry_worthy units, since the resume filtering,
+# the in-place row replacement, and the final dedup-rewrite all have to work
+# together correctly.
+# ---------------------------------------------------------------------------
+
+
+def _load_fresh_module(tmp_path, call_counts):
+    """A fresh module load simulates a fresh process invocation."""
+    spec = importlib.util.spec_from_file_location("deepseek_flash_parameter_sweep_resume_test", MODULE_PATH)
+    ds = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ds)
+
+    ds.BASE = tmp_path
+    ds.make_client = lambda *a, **k: object()
+    ds.get_credit_balance = lambda client: 100.0
+    ds.load_endpoints = lambda client: [
+        ds.Endpoint(tag="fakeprov", provider_name="Fake", quantization="fp8",
+                    supported_parameters=(), price_prompt=0, price_completion=0)
+    ]
+    ds.juice.ensure_local_base_url = lambda url: url
+    ds.time.sleep = lambda *a, **k: None
+    ds.bench.TASKS = [
+        ds.bench.Task("json_schema", "format", "p", 10, ()),
+        ds.bench.Task("bug_diagnosis", "debugging", "p", 10, ()),
+        ds.bench.Task("patch_generation", "coding", "p", 10, ()),
+    ]
+
+    def fake_run_job(client, base_url, job, juice_max_tokens, semaphores):
+        _lane, endpoint, preset_name, _params, task = job
+        key = task.task_id
+        call_counts[key] = call_counts.get(key, 0) + 1
+        n = call_counts[key]
+        base = {"benchmark_lane": "deepseek-flash-param-noncyber", "model_group": "deepseek-flash",
+                "requested_model": "deepseek/deepseek-v4-flash", "endpoint": endpoint.tag,
+                "parameter_preset": preset_name, "task_id": key}
+        if key == "patch_generation":
+            return {**base, "score": 1.0, "status_error": None, "cost": 0.0001, "finish_reason": "stop"}
+        if key == "bug_diagnosis":
+            return {**base, "score": 0, "status_error": "HTTP 404", "cost": 0, "finish_reason": None}
+        # json_schema: fails both attempts (initial + same-run retry) on
+        # invocation 1, then succeeds on invocation 2's resumed attempt.
+        if n <= 2:
+            return {**base, "score": 0, "status_error": "HTTP 429", "cost": 0, "finish_reason": None}
+        return {**base, "score": 1.0, "status_error": None, "cost": 0.0001, "finish_reason": "stop"}
+
+    ds.run_job = fake_run_job
+    return ds
+
+
+def test_resume_retries_only_retry_worthy_failures_across_invocations(tmp_path, monkeypatch):
+    call_counts = {}
+    argv = ["ds", "--skip-juice", "--max-presets", "1", "--endpoint", "fakeprov",
+            "--sqlite-db", "", "--out-prefix", "resume-test"]
+
+    ds1 = _load_fresh_module(tmp_path, call_counts)
+    monkeypatch.setattr(sys, "argv", argv)
+    ds1.main()
+
+    raw = tmp_path / "resume-test-noncyber-raw.jsonl"
+    rows = [json.loads(line) for line in raw.read_text().splitlines()]
+    assert call_counts == {"json_schema": 2, "bug_diagnosis": 1, "patch_generation": 1}
+    assert len(rows) == 3
+
+    # Second, separate invocation against the same on-disk files.
+    ds2 = _load_fresh_module(tmp_path, call_counts)
+    monkeypatch.setattr(sys, "argv", argv)
+    ds2.main()
+
+    rows = [json.loads(line) for line in raw.read_text().splitlines()]
+    by_id = {row["task_id"]: row for row in rows}
+
+    assert len(rows) == 3, "file must stay deduped, not accumulate duplicate rows"
+    assert call_counts["json_schema"] == 3, "retry-worthy failure must be re-attempted on the next invocation"
+    assert call_counts["bug_diagnosis"] == 1, "non-retryable failure must NOT be re-attempted"
+    assert call_counts["patch_generation"] == 1, "success must NOT be re-attempted"
+    assert by_id["json_schema"]["status_error"] is None and by_id["json_schema"]["score"] == 1.0
+    assert by_id["bug_diagnosis"]["status_error"] == "HTTP 404"
+    assert by_id["patch_generation"]["status_error"] is None

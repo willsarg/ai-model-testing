@@ -415,6 +415,15 @@ def is_retry_worthy(status_error):
     return True
 
 
+def is_row_done(row):
+    """True if a row needs no further work: it succeeded, or it failed with a
+    non-retryable error (retrying those forever would waste money on a job
+    that can never succeed). False for a retry-worthy failure, which a resumed
+    run should re-attempt rather than skip."""
+    error = row.get("status_error")
+    return not error or not is_retry_worthy(error)
+
+
 def write_tsv(path, rows):
     if not rows:
         return
@@ -663,9 +672,13 @@ def main():
 
     noncyber_rows = read_jsonl(noncyber_path)
     juice_rows = read_jsonl(juice_path)
+    # Index existing rows by job_key so a job that failed on a previous run and
+    # gets retried on this one replaces its old row instead of duplicating it.
+    noncyber_index = {row_job_key(row): i for i, row in enumerate(noncyber_rows)}
+    juice_index = {row_job_key(row): i for i, row in enumerate(juice_rows)}
     completed = set()
     if not args.no_resume:
-        completed = {row_job_key(row) for row in noncyber_rows + juice_rows}
+        completed = {row_job_key(row) for row in noncyber_rows + juice_rows if is_row_done(row)}
     total_cost = sum(row_cost(row) for row in noncyber_rows + juice_rows)
     jobs = [job for job in build_jobs(endpoints, args, noncyber_tasks, juice_tasks) if job_key(job) not in completed]
     print(
@@ -727,9 +740,17 @@ def main():
                 target_path = noncyber_path if lane == "noncyber" else juice_path
                 append_stream_row(args.sqlite_db, target_path, line_counts, write_lock, row)
                 rows_list = noncyber_rows if lane == "noncyber" else juice_rows
-                rows_list.append(row)
+                rows_index = noncyber_index if lane == "noncyber" else juice_index
+                key = job_key(job)
+                if key in rows_index:
+                    row_index = rows_index[key]
+                    rows_list[row_index] = row
+                else:
+                    rows_list.append(row)
+                    row_index = len(rows_list) - 1
+                    rows_index[key] = row_index
                 if is_retry_worthy(row.get("status_error")):
-                    retry_candidates.append({"job": job, "lane": lane, "index": len(rows_list) - 1})
+                    retry_candidates.append({"job": job, "lane": lane, "index": row_index})
                 if lane == "noncyber":
                     print(
                         f"noncyber\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
