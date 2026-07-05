@@ -97,6 +97,7 @@ Every harness runs through the SDK-backed client (`openrouter_client.py`) and st
 - **Spend is capped and partial results are never lost.** Each harness takes a soft-stop budget (`--soft-stop-usd`, or a module constant). When it trips, the run stops issuing calls but still flushes everything collected so far.
 - **Performance — use concurrency.** After each model call the harness fetches OpenRouter generation metadata (`provider_name`, native token counts, `generation_time`, cost). That endpoint is eventually-consistent, so it adds ~5–9s of polling per call. The DeepSeek sweep hides this behind `--concurrency` by interleaving providers, so a real run wants high concurrency (e.g. `--concurrency 8`) across several `--endpoint`s. At `--concurrency 1–2` it will feel very slow. The single-threaded harnesses (`provider_controlled`, `noncyber`) pay that latency per call by design.
 - **Provider `HTTP 429`s** under concurrency are recorded as row errors, not crashes; lower `--per-endpoint-concurrency` or drop the throttled provider.
+- **The DeepSeek sweep auto-retries retry-worthy errors** (HTTP 429/5xx, transport errors) once, after its initial job set finishes. Non-retryable errors (HTTP 400/401/403/404, which would fail identically again) are not retried. Disable with `--no-auto-retry`.
 
 A fast, self-contained real run (no Juice Shop needed):
 

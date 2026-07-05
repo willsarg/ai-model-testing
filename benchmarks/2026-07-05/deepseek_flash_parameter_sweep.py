@@ -396,6 +396,25 @@ def row_cost(row):
     return float(row.get("total_cost") or row.get("cost") or row.get("total_cost_meta") or 0)
 
 
+def is_retry_worthy(status_error):
+    """True if a row's status_error is plausibly transient and worth one retry.
+
+    HTTP 429 (rate limit) and 5xx are transient. Other 4xx client errors (bad
+    request, auth, not found) will fail identically again, so retrying them
+    would just spend money for the same result. Non-HTTP errors (timeouts,
+    connection resets) are also worth one retry.
+    """
+    if not status_error:
+        return False
+    if status_error.startswith("HTTP "):
+        try:
+            code = int(status_error.split()[1])
+        except (IndexError, ValueError):
+            return True
+        return code == 429 or code >= 500
+    return True
+
+
 def write_tsv(path, rows):
     if not rows:
         return
@@ -579,6 +598,10 @@ def parse_args():
     parser.add_argument("--per-endpoint-concurrency", type=int, default=1, help="Maximum concurrent jobs per endpoint.")
     parser.add_argument("--force", action="store_true", help="Delete existing artifacts for this prefix before running.")
     parser.add_argument("--no-resume", action="store_true", help="Do not skip jobs already present in raw artifacts.")
+    parser.add_argument(
+        "--no-auto-retry", action="store_true",
+        help="Do not automatically retry retry-worthy errors (HTTP 429/5xx, transport errors) once the initial job set completes.",
+    )
     parser.add_argument("--allow-low-balance", action="store_true", help="Run even if the OpenRouter credit balance is below --soft-stop-usd.")
     return parser.parse_args()
 
@@ -661,6 +684,7 @@ def main():
     running_cost = total_cost
     next_job = 0
     futures = {}
+    retry_candidates = []  # [{"job": job, "lane": lane, "index": idx_in_rows_list}]
 
     def submit_more(executor):
         nonlocal next_job
@@ -702,8 +726,11 @@ def main():
                 running_cost += cost
                 target_path = noncyber_path if lane == "noncyber" else juice_path
                 append_stream_row(args.sqlite_db, target_path, line_counts, write_lock, row)
+                rows_list = noncyber_rows if lane == "noncyber" else juice_rows
+                rows_list.append(row)
+                if is_retry_worthy(row.get("status_error")):
+                    retry_candidates.append({"job": job, "lane": lane, "index": len(rows_list) - 1})
                 if lane == "noncyber":
-                    noncyber_rows.append(row)
                     print(
                         f"noncyber\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
                         f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
@@ -712,7 +739,6 @@ def main():
                         flush=True,
                     )
                 else:
-                    juice_rows.append(row)
                     print(
                         f"juice\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
                         f"score={float(row.get('score') or 0):.2f}\tsuccess={row.get('success')}\t"
@@ -724,11 +750,44 @@ def main():
             if running_cost >= args.soft_stop_usd and not futures:
                 break
 
+    if retry_candidates and not args.no_auto_retry:
+        print(
+            f"\nRetry pass: {len(retry_candidates)} job(s) with retry-worthy errors "
+            f"(HTTP 429/5xx or transport errors) from the initial run.",
+            flush=True,
+        )
+        for entry in retry_candidates:
+            if running_cost >= args.soft_stop_usd:
+                print("Retry pass: soft stop reached; stopping retries.", flush=True)
+                break
+            time.sleep(3)  # brief pause to let provider-side rate limits reset
+            job = entry["job"]
+            lane, endpoint, preset_name, _params, task = job
+            row = run_job(client, base_url, job, args.juice_max_tokens, semaphores)
+            cost = row_cost(row)
+            running_cost += cost
+            target_path = noncyber_path if lane == "noncyber" else juice_path
+            append_stream_row(args.sqlite_db, target_path, line_counts, write_lock, row)
+            rows_list = noncyber_rows if lane == "noncyber" else juice_rows
+            rows_list[entry["index"]] = row
+            print(
+                f"retry\t{lane}\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
+                f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+                f"cost=${cost:.6f}\trunning=${running_cost:.6f}\t"
+                f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                flush=True,
+            )
+
     paths = []
     if noncyber_rows:
+        # Rewrite the raw file from the final in-memory rows so a retried job's
+        # corrected row replaces (not duplicates) its original error line before
+        # the force reimport below.
+        write_jsonl(noncyber_path, noncyber_rows)
         write_tsv(BASE / f"{out_prefix}-noncyber-raw.tsv", noncyber_rows)
         paths.append(noncyber_path)
     if juice_rows:
+        write_jsonl(juice_path, juice_rows)
         write_tsv(BASE / f"{out_prefix}-juice-raw.tsv", juice_rows)
         paths.append(juice_path)
     summary = summarize(noncyber_rows + juice_rows)
