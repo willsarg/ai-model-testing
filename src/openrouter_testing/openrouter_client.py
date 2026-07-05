@@ -121,6 +121,21 @@ def send_response(
     return data, elapsed, err
 
 
+def get_credit_balance(client: OpenRouter) -> float | None:
+    """Return remaining OpenRouter credit balance in USD (purchased minus used),
+    or None if it cannot be fetched. This is the true hard spend limit — distinct
+    from any per-key monthly spend cap."""
+    try:
+        data = client.credits.get_credits().model_dump(by_alias=True)
+    except Exception:  # noqa: BLE001 - a missing balance should not crash a run
+        return None
+    inner = data.get("data", data)
+    total, used = inner.get("total_credits"), inner.get("total_usage")
+    if total is None or used is None:
+        return None
+    return float(total) - float(used)
+
+
 def chat_text(data: dict[str, Any]) -> str:
     """Extract assistant text from a chat/completions response dict."""
     try:

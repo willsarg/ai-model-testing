@@ -293,3 +293,34 @@ def test_make_client_returns_instance_with_key(monkeypatch):
     assert isinstance(client, StubOpenRouter)
     assert client.api_key == "test-key"
     assert stub_instances == [client]
+
+
+# ---------------------------------------------------------------------------
+# get_credit_balance
+# ---------------------------------------------------------------------------
+
+
+def _credits_client(dump):
+    client = MagicMock()
+    client.credits.get_credits.return_value.model_dump.return_value = dump
+    return client
+
+
+def test_get_credit_balance_subtracts_usage_from_credits():
+    client = _credits_client({"data": {"total_credits": 40.0, "total_usage": 25.8}})
+    assert oc.get_credit_balance(client) == pytest.approx(14.2)
+
+
+def test_get_credit_balance_without_data_envelope():
+    client = _credits_client({"total_credits": 10.0, "total_usage": 3.0})
+    assert oc.get_credit_balance(client) == pytest.approx(7.0)
+
+
+def test_get_credit_balance_missing_fields_returns_none():
+    assert oc.get_credit_balance(_credits_client({"data": {"total_credits": 40.0}})) is None
+
+
+def test_get_credit_balance_on_exception_returns_none():
+    client = MagicMock()
+    client.credits.get_credits.side_effect = RuntimeError("boom")
+    assert oc.get_credit_balance(client) is None

@@ -17,7 +17,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
+from openrouter_testing.openrouter_client import (
+    chat_text,
+    fetch_generation,
+    get_credit_balance,
+    make_client,
+    send_chat,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -573,6 +579,7 @@ def parse_args():
     parser.add_argument("--per-endpoint-concurrency", type=int, default=1, help="Maximum concurrent jobs per endpoint.")
     parser.add_argument("--force", action="store_true", help="Delete existing artifacts for this prefix before running.")
     parser.add_argument("--no-resume", action="store_true", help="Do not skip jobs already present in raw artifacts.")
+    parser.add_argument("--allow-low-balance", action="store_true", help="Run even if the OpenRouter credit balance is below --soft-stop-usd.")
     return parser.parse_args()
 
 
@@ -581,6 +588,20 @@ def main():
     BASE.mkdir(parents=True, exist_ok=True)
     args = parse_args()
     client = make_client()
+
+    # Preflight: refuse to start if the actual credit balance can't cover the
+    # per-run soft-stop budget (the real hard limit, not the per-key spend cap).
+    balance = get_credit_balance(client)
+    if balance is None:
+        print("Preflight: could not fetch OpenRouter credit balance; proceeding.", flush=True)
+    else:
+        print(f"Preflight: OpenRouter credit balance ${balance:.4f} (soft stop ${args.soft_stop_usd:.4f}).", flush=True)
+        if balance < args.soft_stop_usd and not args.allow_low_balance:
+            raise SystemExit(
+                f"Refusing to start: credit balance ${balance:.4f} is below the soft-stop "
+                f"budget ${args.soft_stop_usd:.4f}. Add credits or pass --allow-low-balance."
+            )
+
     endpoints = selected_endpoints(load_endpoints(client), args.endpoint, args.max_endpoints)
     if not endpoints:
         raise SystemExit("No endpoints selected")
