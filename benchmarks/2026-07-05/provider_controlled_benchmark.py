@@ -80,13 +80,20 @@ TASKS = [t for t in bench.TASKS if t.task_id in TASK_IDS]
 
 
 def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
+    provider_preferences = {"order": [endpoint], "allow_fallbacks": False, "zdr": True}
+    request_params = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "provider": provider_preferences,
+    }
     data, elapsed, err = send_chat(
         client,
-        model=model,
+        model=request_params["model"],
         messages=[{"role": "user", "content": task.prompt}],
-        max_tokens=max_tokens,
-        temperature=0,
-        provider={"order": [endpoint], "allow_fallbacks": False, "zdr": True},
+        max_tokens=request_params["max_tokens"],
+        temperature=request_params["temperature"],
+        provider=request_params["provider"],
     )
     generation_id = data.get("id")
     text = chat_text(data)
@@ -116,6 +123,8 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
         "model_group": model_group,
         "requested_model": model,
         "endpoint": endpoint,
+        "request_params": request_params,
+        "provider_preferences": provider_preferences,
         "task_id": task.task_id,
         "category": task.category,
         "repetition": rep,

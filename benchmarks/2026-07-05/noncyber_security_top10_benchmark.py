@@ -52,6 +52,56 @@ MAX_TOKENS = 1800
 SOFT_STOP_USD = 5.0
 
 
+def parse_route(value):
+    parts = value.split(":", 2)
+    if len(parts) != 3:
+        raise argparse.ArgumentTypeError(
+            f"Invalid route {value!r}; expected group:model:endpoint"
+        )
+    return tuple(parts)
+
+
+def read_jsonl(path):
+    if not path.exists():
+        return []
+    rows = []
+    with path.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def append_jsonl(path, row):
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def row_key(row):
+    return (
+        row.get("model_group"),
+        row.get("requested_model"),
+        row.get("endpoint"),
+        row.get("task_id"),
+    )
+
+
+def is_retry_worthy(status_error):
+    if not status_error:
+        return False
+    if status_error.startswith("HTTP "):
+        try:
+            code = int(status_error.split()[1])
+        except (IndexError, ValueError):
+            return True
+        return code == 429 or code >= 500
+    return True
+
+
+def is_row_done(row):
+    return not row.get("status_error") or not is_retry_worthy(row.get("status_error"))
+
+
 def write_jsonl(path, rows):
     with path.open("w", encoding="utf-8") as f:
         for row in rows:
@@ -142,13 +192,13 @@ def write_summary_tsv(path, rows):
             writer.writerow(out)
 
 
-def write_markdown(path, rows, total_cost):
+def write_markdown(path, rows, total_cost, task_count=None, max_tokens=MAX_TOKENS):
     lines = [
         "# Non-Cyber Benchmark for Security Top-10 Routes",
         "",
         f"- Routes: `{len(rows)}`",
-        f"- Tasks per route: `{len(TASKS)}`",
-        f"- Max tokens per call: `{MAX_TOKENS}`",
+        f"- Tasks per route: `{task_count if task_count is not None else len(TASKS)}`",
+        f"- Max tokens per call: `{max_tokens}`",
         f"- Measured model cost: `${total_cost:.6f}`",
         "- Sort: answer quality/effective score first, then completion rate, then tokens/sec.",
         "- Cybersecurity-specific Juice Shop tasks are excluded from this run.",
@@ -183,19 +233,64 @@ def main():
     BASE.mkdir(parents=True, exist_ok=True)
     parser = argparse.ArgumentParser()
     parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH), help="SQLite benchmark corpus path.")
+    parser.add_argument("--route", action="append", type=parse_route, help="Route as group:model:endpoint. Repeat for multiple routes.")
+    parser.add_argument("--out-prefix", default=OUT_PREFIX)
+    parser.add_argument("--task-id", action="append", help="Task id to include. Repeat for multiple tasks. Defaults to the full non-cyber task set.")
+    parser.add_argument("--max-routes", type=int)
+    parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
+    parser.add_argument("--soft-stop-usd", type=float, default=SOFT_STOP_USD)
+    parser.add_argument("--force", action="store_true", help="Delete existing artifacts for --out-prefix before running.")
+    parser.add_argument("--no-resume", action="store_true", help="Do not skip already completed rows for this prefix.")
     args = parser.parse_args()
     client = make_client()
 
-    rows = []
-    total = 0.0
+    routes = args.route or ROUTES
+    if args.max_routes:
+        routes = routes[:args.max_routes]
+    tasks = TASKS
+    if args.task_id:
+        wanted = set(args.task_id)
+        tasks = [task for task in TASKS if task.task_id in wanted]
+        missing = wanted - {task.task_id for task in tasks}
+        if missing:
+            raise SystemExit(f"Unknown task id(s): {', '.join(sorted(missing))}")
+    if not routes:
+        raise SystemExit("No routes selected")
+    if not tasks:
+        raise SystemExit("No tasks selected")
+
+    raw_path = BASE / f"{args.out_prefix}-raw.jsonl"
+    raw_tsv_path = BASE / f"{args.out_prefix}-raw.tsv"
+    summary_path = BASE / f"{args.out_prefix}-summary.tsv"
+    md_path = BASE / f"{args.out_prefix}-summary.md"
+    if args.force:
+        for path in [raw_path, raw_tsv_path, summary_path, md_path]:
+            if path.exists():
+                path.unlink()
+
+    rows = [] if args.force else read_jsonl(raw_path)
+    completed = set()
+    if not args.no_resume:
+        completed = {row_key(row) for row in rows if is_row_done(row)}
+    total = sum(float(row.get("cost") or row.get("total_cost_meta") or 0) for row in rows)
+    print(
+        f"Prepared routes={len(routes)} tasks={len(tasks)} existing_rows={len(rows)} "
+        f"skipped_existing={len(completed)} existing_cost=${total:.6f}",
+        flush=True,
+    )
     try:
-        for model_group, model, endpoint in ROUTES:
-            for task in TASKS:
-                if total >= SOFT_STOP_USD:
+        for model_group, model, endpoint in routes:
+            for task in tasks:
+                if total >= args.soft_stop_usd:
                     raise SystemExit(f"Soft stop reached: ${total:.6f}")
-                row = provider_bench.call_route(client, model_group, model, endpoint, task, 1, MAX_TOKENS)
+                key = (model_group, model, endpoint, task.task_id)
+                if key in completed:
+                    continue
+                row = provider_bench.call_route(client, model_group, model, endpoint, task, 1, args.max_tokens)
                 row["benchmark_lane"] = "noncyber-security-top10"
+                row["run_out_prefix"] = args.out_prefix
                 rows.append(row)
+                append_jsonl(raw_path, row)
                 cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
                 total += cost
                 print(
@@ -207,15 +302,13 @@ def main():
                 )
     finally:
         if rows:
-            raw_path = BASE / f"{OUT_PREFIX}-raw.jsonl"
-            raw_tsv_path = BASE / f"{OUT_PREFIX}-raw.tsv"
-            summary_path = BASE / f"{OUT_PREFIX}-summary.tsv"
-            md_path = BASE / f"{OUT_PREFIX}-summary.md"
+            # Rewrite from memory so a forced run or resumed run leaves one
+            # consistently formatted file even though rows stream during calls.
             write_jsonl(raw_path, rows)
             write_tsv(raw_tsv_path, rows)
             summary = aggregate(rows)
             write_summary_tsv(summary_path, summary)
-            write_markdown(md_path, summary, total)
+            write_markdown(md_path, summary, total, task_count=len(tasks), max_tokens=args.max_tokens)
             import_sqlite(args.sqlite_db, raw_path)
             print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
             print(f"Total measured cost: ${total:.6f}")
