@@ -33,6 +33,7 @@ class UnclassifiedArtifactWarning(UserWarning):
 # experiment inference falls back to a stem heuristic and warns.
 KNOWN_ARTIFACT_PREFIXES = (
     "juice-shop-security",
+    "noncyber-model-matrix",
     "noncyber-security-top10",
     "provider-controlled",
     "frontier-full-suite",
@@ -327,6 +328,8 @@ def infer_experiment_name(path: Path, row: dict[str, Any] | None = None) -> str:
     name = path.name
     if name.startswith("juice-shop-security"):
         return "juice-shop-security"
+    if name.startswith("noncyber-model-matrix"):
+        return "noncyber-model-matrix"
     if name.startswith("noncyber-security-top10"):
         return "noncyber-security-top10"
     if name.startswith("provider-controlled"):
@@ -348,6 +351,8 @@ def infer_benchmark_lane(path: Path, row: dict[str, Any]) -> str:
         return "noncyber-security-top10-retry"
     if name.startswith("noncyber-security-top10"):
         return "noncyber-security-top10"
+    if name.startswith("noncyber-model-matrix"):
+        return str(row.get("benchmark_lane") or "noncyber-model-matrix")
     if name.startswith("juice-shop-security"):
         return "juice-shop-security"
     if name.startswith("provider-controlled"):
@@ -364,6 +369,8 @@ def infer_harness_name(path: Path) -> str:
         return "juice_shop_security_benchmark.py"
     if name.startswith("provider-controlled"):
         return "provider_controlled_benchmark.py"
+    if name.startswith("noncyber-model-matrix"):
+        return "noncyber_security_top10_benchmark.py"
     if name.startswith("noncyber-security-top10"):
         return "noncyber_security_top10_benchmark.py"
     return "unknown"

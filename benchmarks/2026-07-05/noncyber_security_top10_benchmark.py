@@ -192,9 +192,16 @@ def write_summary_tsv(path, rows):
             writer.writerow(out)
 
 
-def write_markdown(path, rows, total_cost, task_count=None, max_tokens=MAX_TOKENS):
+def write_markdown(
+    path,
+    rows,
+    total_cost,
+    task_count=None,
+    max_tokens=MAX_TOKENS,
+    title="Non-Cyber Model Matrix Benchmark",
+):
     lines = [
-        "# Non-Cyber Benchmark for Security Top-10 Routes",
+        f"# {title}",
         "",
         f"- Routes: `{len(rows)}`",
         f"- Tasks per route: `{task_count if task_count is not None else len(TASKS)}`",
@@ -235,6 +242,8 @@ def main():
     parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH), help="SQLite benchmark corpus path.")
     parser.add_argument("--route", action="append", type=parse_route, help="Route as group:model:endpoint. Repeat for multiple routes.")
     parser.add_argument("--out-prefix", default=OUT_PREFIX)
+    parser.add_argument("--benchmark-lane", help="Benchmark lane to store in raw rows. Defaults to --out-prefix.")
+    parser.add_argument("--title", default="Non-Cyber Model Matrix Benchmark", help="Markdown report title.")
     parser.add_argument("--task-id", action="append", help="Task id to include. Repeat for multiple tasks. Defaults to the full non-cyber task set.")
     parser.add_argument("--max-routes", type=int)
     parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
@@ -243,6 +252,7 @@ def main():
     parser.add_argument("--no-resume", action="store_true", help="Do not skip already completed rows for this prefix.")
     args = parser.parse_args()
     client = make_client()
+    benchmark_lane = args.benchmark_lane or args.out_prefix
 
     routes = args.route or ROUTES
     if args.max_routes:
@@ -287,7 +297,7 @@ def main():
                 if key in completed:
                     continue
                 row = provider_bench.call_route(client, model_group, model, endpoint, task, 1, args.max_tokens)
-                row["benchmark_lane"] = "noncyber-security-top10"
+                row["benchmark_lane"] = benchmark_lane
                 row["run_out_prefix"] = args.out_prefix
                 rows.append(row)
                 append_jsonl(raw_path, row)
@@ -308,7 +318,14 @@ def main():
             write_tsv(raw_tsv_path, rows)
             summary = aggregate(rows)
             write_summary_tsv(summary_path, summary)
-            write_markdown(md_path, summary, total, task_count=len(tasks), max_tokens=args.max_tokens)
+            write_markdown(
+                md_path,
+                summary,
+                total,
+                task_count=len(tasks),
+                max_tokens=args.max_tokens,
+                title=args.title,
+            )
             import_sqlite(args.sqlite_db, raw_path)
             print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
             print(f"Total measured cost: ${total:.6f}")

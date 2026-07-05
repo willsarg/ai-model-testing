@@ -200,6 +200,11 @@ def test_infer_experiment_name_noncyber_retry():
     assert db.infer_experiment_name(p, None) == "noncyber-security-top10"
 
 
+def test_infer_experiment_name_noncyber_model_matrix():
+    p = Path("noncyber-model-matrix-rank12-deepseek-flash-raw.jsonl")
+    assert db.infer_experiment_name(p, None) == "noncyber-model-matrix"
+
+
 def test_infer_experiment_name_provider_controlled():
     p = Path("provider-controlled-raw.jsonl")
     assert db.infer_experiment_name(p, None) == "provider-controlled"
@@ -236,6 +241,13 @@ def test_infer_benchmark_lane_noncyber_corrected_maps_to_base_lane():
 def test_infer_benchmark_lane_noncyber_retry_has_distinct_lane():
     p = Path("noncyber-security-top10-retry-raw.jsonl")
     assert db.infer_benchmark_lane(p, {}) == "noncyber-security-top10-retry"
+
+
+def test_infer_benchmark_lane_noncyber_model_matrix_uses_row_lane():
+    p = Path("noncyber-model-matrix-rank12-deepseek-flash-raw.jsonl")
+    assert db.infer_benchmark_lane(p, {"benchmark_lane": "noncyber-model-matrix-rank12"}) == (
+        "noncyber-model-matrix-rank12"
+    )
 
 
 def test_infer_benchmark_lane_provider_controlled():
@@ -277,6 +289,12 @@ def test_infer_harness_name_noncyber_corrected_and_retry_both_match():
         "noncyber_security_top10_benchmark.py"
     )
     assert db.infer_harness_name(Path("noncyber-security-top10-retry-raw.jsonl")) == (
+        "noncyber_security_top10_benchmark.py"
+    )
+
+
+def test_infer_harness_name_noncyber_model_matrix():
+    assert db.infer_harness_name(Path("noncyber-model-matrix-rank12-raw.jsonl")) == (
         "noncyber_security_top10_benchmark.py"
     )
 
