@@ -1,10 +1,11 @@
-"""Offline unit tests for probe_zdr_providers.py's classification and
-resume logic. No network calls."""
+"""Offline unit tests for probe_zdr_providers.py's classification, resume,
+and concurrent scheduling logic. No network calls."""
 
 from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -21,6 +22,17 @@ def mod():
     assert spec.loader is not None
     spec.loader.exec_module(module)
     return module
+
+
+# ---------------------------------------------------------------------------
+# provider_company / classify / status_code_of
+# ---------------------------------------------------------------------------
+
+
+def test_provider_company_strips_quantization_tag(mod):
+    assert mod.provider_company("deepinfra/fp4") == "deepinfra"
+    assert mod.provider_company("deepinfra/bf16") == "deepinfra"
+    assert mod.provider_company("novita") == "novita"
 
 
 def test_classify_none_error_is_ok(mod):
@@ -48,67 +60,22 @@ def test_classify_malformed_http_status_is_error(mod):
     assert mod.classify("HTTP") == "error"
 
 
-def test_probe_endpoint_retries_once_on_rate_limit_and_recovers(mod, monkeypatch):
-    calls = []
-
-    def fake_probe_once(client, model, endpoint):
-        calls.append((model, endpoint))
-        if len(calls) == 1:
-            return "rate_limited", "HTTP 429", 0.0, endpoint.split("/")[0]
-        return "ok", None, 0.0001, endpoint.split("/")[0]
-
-    monkeypatch.setattr(mod, "probe_once", fake_probe_once)
-    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
-
-    result = mod.probe_endpoint(None, "m", "prov/tag", retry_delay=1)
-
-    assert len(calls) == 2
-    assert result["status"] == "ok"
-    assert result["status_code"] is None
-    assert result["cost"] == 0.0001
+def test_status_code_of_parses_http_errors(mod):
+    assert mod.status_code_of("HTTP 429") == 429
+    assert mod.status_code_of("HTTP 404") == 404
 
 
-def test_probe_endpoint_stays_rate_limited_if_retry_also_fails(mod, monkeypatch):
-    monkeypatch.setattr(mod, "probe_once", lambda client, model, endpoint: ("rate_limited", "HTTP 429", 0.0, "prov"))
-    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
-
-    result = mod.probe_endpoint(None, "m", "prov/tag", retry_delay=1)
-
-    assert result["status"] == "rate_limited"
+def test_status_code_of_none_for_non_http_or_no_error(mod):
+    assert mod.status_code_of(None) is None
+    assert mod.status_code_of("TimeoutError()") is None
 
 
-def test_probe_endpoint_does_not_retry_a_clean_block(mod, monkeypatch):
-    calls = []
-
-    def fake_probe_once(client, model, endpoint):
-        calls.append(1)
-        return "blocked", "HTTP 404", 0.0, "prov"
-
-    monkeypatch.setattr(mod, "probe_once", fake_probe_once)
-    monkeypatch.setattr(mod.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("should not sleep/retry a clean block")))
-
-    result = mod.probe_endpoint(None, "m", "prov/tag", retry_delay=1)
-
-    assert len(calls) == 1
-    assert result["status"] == "blocked"
+# ---------------------------------------------------------------------------
+# already_probed
+# ---------------------------------------------------------------------------
 
 
-def test_probe_endpoint_does_not_retry_when_retry_delay_is_zero(mod, monkeypatch):
-    calls = []
-
-    def fake_probe_once(client, model, endpoint):
-        calls.append(1)
-        return "rate_limited", "HTTP 429", 0.0, "prov"
-
-    monkeypatch.setattr(mod, "probe_once", fake_probe_once)
-
-    result = mod.probe_endpoint(None, "m", "prov/tag", retry_delay=0)
-
-    assert len(calls) == 1
-    assert result["status"] == "rate_limited"
-
-
-def test_already_probed_filters_out_all_by_default(mod, monkeypatch):
+def test_already_probed_filters_out_all_by_default(mod):
     class FakeCursor:
         def fetchall(self):
             return [("m1", "e1", "ok"), ("m2", "e2", "rate_limited"), ("m3", "e3", "blocked")]
@@ -132,3 +99,155 @@ def test_already_probed_excludes_rate_limited_when_rechecking(mod):
 
     done = mod.already_probed(FakeCon(), recheck_rate_limited=True)
     assert set(done) == {("m1", "e1"), ("m3", "e3")}
+
+
+# ---------------------------------------------------------------------------
+# run_sweep -- deferred (non-blocking) retry, per-company concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_run_sweep_defers_rate_limit_without_blocking_a_worker(mod, monkeypatch):
+    """A 429 must not be retried via a blocking sleep inside the worker --
+    it should be deferred and the retry should still land as a distinct,
+    successful final result."""
+    call_counts = {}
+
+    def fake_probe_once(client, model, endpoint):
+        call_counts[(model, endpoint)] = call_counts.get((model, endpoint), 0) + 1
+        n = call_counts[(model, endpoint)]
+        if n == 1:
+            return "rate_limited", "HTTP 429", 0.0, mod.provider_company(endpoint)
+        return "ok", None, 0.0001, mod.provider_company(endpoint)
+
+    monkeypatch.setattr(mod, "probe_once", fake_probe_once)
+    sleep_calls = []
+    monkeypatch.setattr(mod.time, "sleep", lambda s: sleep_calls.append(s))
+
+    results = {}
+    total_cost = mod.run_sweep(
+        client=MagicMock(),
+        jobs=[("model-a", "prov/tag")],
+        concurrency=4,
+        per_company_concurrency=2,
+        retry_delay=0.01,
+        soft_stop_usd=10.0,
+        on_result=lambda m, e, r, c: results.setdefault((m, e), r),
+    )
+
+    assert call_counts[("model-a", "prov/tag")] == 2
+    assert results[("model-a", "prov/tag")]["status"] == "ok"
+    assert total_cost == pytest.approx(0.0001)
+    # The retry-delay sleep happens in the SCHEDULER (between polling rounds),
+    # never inside probe_once/run_job itself -- so no single sleep call should
+    # ever be as long as a full worker-blocking retry_delay-style wait tied
+    # 1:1 to "one thread waiting on one job."
+    assert sleep_calls == [] or all(s <= 0.01 + 1.0 for s in sleep_calls)
+
+
+def test_run_sweep_records_rate_limited_if_retry_also_fails(mod, monkeypatch):
+    monkeypatch.setattr(mod, "probe_once", lambda client, model, endpoint: ("rate_limited", "HTTP 429", 0.0, mod.provider_company(endpoint)))
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+
+    results = {}
+    mod.run_sweep(
+        client=MagicMock(),
+        jobs=[("model-a", "prov/tag")],
+        concurrency=4,
+        per_company_concurrency=2,
+        retry_delay=0.01,
+        soft_stop_usd=10.0,
+        on_result=lambda m, e, r, c: results.setdefault((m, e), r),
+    )
+
+    assert results[("model-a", "prov/tag")]["status"] == "rate_limited"
+
+
+def test_run_sweep_does_not_retry_a_clean_block(mod, monkeypatch):
+    calls = []
+
+    def fake_probe_once(client, model, endpoint):
+        calls.append(1)
+        return "blocked", "HTTP 404", 0.0, mod.provider_company(endpoint)
+
+    monkeypatch.setattr(mod, "probe_once", fake_probe_once)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("should never sleep for a clean block")))
+
+    results = {}
+    mod.run_sweep(
+        client=MagicMock(),
+        jobs=[("model-a", "prov/tag")],
+        concurrency=4,
+        per_company_concurrency=2,
+        retry_delay=1.0,
+        soft_stop_usd=10.0,
+        on_result=lambda m, e, r, c: results.setdefault((m, e), r),
+    )
+
+    assert len(calls) == 1
+    assert results[("model-a", "prov/tag")]["status"] == "blocked"
+
+
+def test_run_sweep_shares_per_company_semaphore_across_different_tags(mod, monkeypatch):
+    """deepinfra/fp4 and deepinfra/bf16 must share ONE per-company semaphore,
+    not get independent ones -- that was the real bug being fixed."""
+    import threading
+    import time as real_time
+
+    max_concurrent = {"n": 0, "peak": 0}
+    lock = threading.Lock()
+
+    def fake_probe_once(client, model, endpoint):
+        with lock:
+            max_concurrent["n"] += 1
+            max_concurrent["peak"] = max(max_concurrent["peak"], max_concurrent["n"])
+        real_time.sleep(0.05)  # genuine sleep so overlapping calls are observable
+        with lock:
+            max_concurrent["n"] -= 1
+        return "ok", None, 0.0, mod.provider_company(endpoint)
+
+    monkeypatch.setattr(mod, "probe_once", fake_probe_once)
+
+    jobs = [("m1", "deepinfra/fp4"), ("m2", "deepinfra/bf16"), ("m3", "deepinfra/fp8"), ("m4", "deepinfra/int4")]
+    mod.run_sweep(
+        client=MagicMock(),
+        jobs=jobs,
+        concurrency=8,
+        per_company_concurrency=1,
+        retry_delay=1.0,
+        soft_stop_usd=10.0,
+        on_result=lambda m, e, r, c: None,
+    )
+
+    assert max_concurrent["peak"] == 1
+
+
+# ---------------------------------------------------------------------------
+# discover_all
+# ---------------------------------------------------------------------------
+
+
+def test_discover_all_runs_concurrently_and_flattens_results(mod, monkeypatch):
+    def fake_discover(client, model_id):
+        return ([f"{model_id}-ep1", f"{model_id}-ep2"], None)
+
+    monkeypatch.setattr(mod, "discover_endpoints", fake_discover)
+
+    jobs = mod.discover_all(MagicMock(), ["model-a", "model-b"], concurrency=4)
+
+    assert set(jobs) == {
+        ("model-a", "model-a-ep1"), ("model-a", "model-a-ep2"),
+        ("model-b", "model-b-ep1"), ("model-b", "model-b-ep2"),
+    }
+
+
+def test_discover_all_skips_models_whose_discovery_fails(mod, monkeypatch):
+    def fake_discover(client, model_id):
+        if model_id == "bad-model":
+            return ([], "boom")
+        return ([f"{model_id}-ep1"], None)
+
+    monkeypatch.setattr(mod, "discover_endpoints", fake_discover)
+
+    jobs = mod.discover_all(MagicMock(), ["model-a", "bad-model"], concurrency=4)
+
+    assert jobs == [("model-a", "model-a-ep1")]

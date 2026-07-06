@@ -4,11 +4,18 @@ one for ZDR + account access, recording results in the zdr_probes table so
 later runs never have to re-guess "does this model/provider combo work."
 
 Respectful-use design:
-- Modest concurrency (default 4 total, 1 per provider tag) -- never hammers
-  a single provider even though many different models may route through it.
-- A 429 gets exactly one retry after a real delay (not an immediate storm);
-  if it's still 429 after that, it's recorded as rate_limited and left alone
-  rather than retried further this run.
+- Endpoint discovery (pure metadata, no inference cost) runs concurrently
+  across models -- no reason to do 175 sequential round-trips for that.
+- Per-provider-company concurrency (default 2), not per-exact-tag: a company
+  like DeepInfra serving both `deepinfra/fp4` and `deepinfra/bf16` shares one
+  limit, so we never accidentally hit one company harder just because two
+  models route through different quantization tags on it.
+- A 429 gets exactly one retry after a real delay. Critically, that delay
+  does NOT block a worker thread: the job is deferred (not_before = now +
+  delay) and the scheduler keeps other work moving in the meantime, resuming
+  the deferred job once its cooldown has passed. A worker thread sleeping is
+  capacity silently taken away from a concurrency budget that's supposed to
+  keep many independent providers busy; a deferred job is not.
 - Resumable: a (model, endpoint) pair already recorded is skipped unless
   --recheck-rate-limited is passed (only re-checks the ones that were
   inconclusive last time, not everything).
@@ -16,6 +23,7 @@ Respectful-use design:
   benchmark runs.
 """
 import argparse
+import collections
 import concurrent.futures
 import threading
 import time
@@ -25,6 +33,10 @@ from openrouter_testing.config import DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.openrouter_client import make_client, send_chat
 
 PROBE_PROMPT = "Say OK."
+
+
+def provider_company(endpoint):
+    return endpoint.split("/")[0]
 
 
 def classify(err):
@@ -56,45 +68,43 @@ def probe_once(client, model, endpoint):
     # The chat-completion response has no provider-name field (that only
     # comes from the /generation metadata endpoint) -- the endpoint tag
     # itself already identifies the provider precisely enough for this probe.
-    return status, err, cost, endpoint.split("/")[0]
+    return status, err, cost, provider_company(endpoint)
 
 
-def probe_endpoint(client, model, endpoint, retry_delay):
-    status, err, cost, provider_name = probe_once(client, model, endpoint)
-    status_code = None
+def status_code_of(err):
     if err and err.startswith("HTTP "):
         try:
-            status_code = int(err.split()[1])
+            return int(err.split()[1])
         except (IndexError, ValueError):
-            pass
-    if status == "rate_limited" and retry_delay > 0:
-        time.sleep(retry_delay)
-        status2, err2, cost2, provider_name2 = probe_once(client, model, endpoint)
-        cost += cost2
-        if status2 == "ok":
-            status, err, provider_name = status2, err2, provider_name2 or provider_name
-            status_code = None
-        elif status2 == "blocked":
-            status, err, provider_name = status2, err2, provider_name2 or provider_name
-            status_code = 404
-    return {
-        "status": status,
-        "status_code": status_code,
-        "cost": cost,
-        "provider_name": provider_name,
-        "notes": err,
-    }
+            return None
+    return None
 
 
 def discover_endpoints(client, model_id):
     author, slug = model_id.split("/", 1)
-    slug = slug  # keep :free etc. as part of slug
     try:
         r = client.endpoints.list(author=author, slug=slug).model_dump(by_alias=True)
     except Exception as exc:
         return [], repr(exc)
     endpoints = (r.get("data") or {}).get("endpoints") or []
     return [e.get("tag") for e in endpoints if e.get("tag")], None
+
+
+def discover_all(client, models, concurrency):
+    """Discover endpoints for every model concurrently -- these are free
+    metadata calls, no reason to do them one at a time."""
+    jobs = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+        futures = {executor.submit(discover_endpoints, client, model_id): model_id for model_id in models}
+        for future in concurrent.futures.as_completed(futures):
+            model_id = futures[future]
+            endpoints, disc_err = future.result()
+            if disc_err:
+                print(f"  {model_id}: endpoint discovery failed: {disc_err}", flush=True)
+                continue
+            for endpoint in endpoints:
+                jobs.append((model_id, endpoint))
+    return jobs
 
 
 def already_probed(con, recheck_rate_limited):
@@ -132,6 +142,72 @@ def record(con, lock, model_id, endpoint, result):
         con.commit()
 
 
+def run_sweep(client, jobs, concurrency, per_company_concurrency, retry_delay, soft_stop_usd, on_result):
+    """Drain `jobs` (a list of (model_id, endpoint)) through a bounded pool,
+    deferring (not sleeping) on rate-limited endpoints. Returns total cost.
+    `on_result(model_id, endpoint, result)` is called for every final result.
+    """
+    lock = threading.Lock()
+    companies = sorted({provider_company(endpoint) for _, endpoint in jobs})
+    semaphores = {company: threading.Semaphore(per_company_concurrency) for company in companies}
+    total_cost = 0.0
+    queue = collections.deque((m, e, False) for m, e in jobs)
+    deferred = []  # (not_before_epoch_seconds, model_id, endpoint)
+    futures = {}
+
+    def run_job(model_id, endpoint, is_retry):
+        with semaphores[provider_company(endpoint)]:
+            status, err, cost, provider_name = probe_once(client, model_id, endpoint)
+        return status, err, cost, provider_name, is_retry
+
+    def promote_ready_deferrals():
+        now = time.time()
+        ready = [d for d in deferred if d[0] <= now]
+        for d in ready:
+            deferred.remove(d)
+            queue.appendleft((d[1], d[2], True))
+
+    def submit_more(executor):
+        promote_ready_deferrals()
+        while queue and len(futures) < concurrency and total_cost < soft_stop_usd:
+            model_id, endpoint, is_retry = queue.popleft()
+            future = executor.submit(run_job, model_id, endpoint, is_retry)
+            futures[future] = (model_id, endpoint, is_retry)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+        submit_more(executor)
+        while futures or deferred:
+            if not futures and deferred:
+                time.sleep(max(0.0, min(d[0] for d in deferred) - time.time()))
+                submit_more(executor)
+                continue
+            done_futures, _ = concurrent.futures.wait(futures, timeout=1.0, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done_futures:
+                model_id, endpoint, is_retry = futures.pop(future)
+                try:
+                    status, err, cost, provider_name, _ = future.result()
+                except Exception as exc:
+                    status, err, cost, provider_name = "error", repr(exc), 0, None
+                total_cost += cost or 0
+                if status == "rate_limited" and not is_retry and retry_delay > 0:
+                    deferred.append((time.time() + retry_delay, model_id, endpoint))
+                    continue
+                result = {
+                    "status": status,
+                    "status_code": status_code_of(err),
+                    "cost": cost,
+                    "provider_name": provider_name,
+                    "notes": err,
+                }
+                on_result(model_id, endpoint, result, total_cost)
+            submit_more(executor)
+            if total_cost >= soft_stop_usd and not futures and not deferred:
+                print(f"Soft stop reached: ${total_cost:.6f}", flush=True)
+                break
+
+    return total_cost
+
+
 def main():
     load_project_env()
     parser = argparse.ArgumentParser()
@@ -139,9 +215,10 @@ def main():
     parser.add_argument("--model", action="append", help="Model id to probe. Repeat for multiple. Defaults to every model in model_catalog.")
     parser.add_argument("--publisher", action="append", help="Only probe models from these publishers.")
     parser.add_argument("--max-models", type=int)
-    parser.add_argument("--concurrency", type=int, default=4)
-    parser.add_argument("--per-provider-concurrency", type=int, default=1)
-    parser.add_argument("--retry-delay", type=float, default=20.0, help="Seconds to wait before retrying a 429 once.")
+    parser.add_argument("--concurrency", type=int, default=12, help="Max total concurrent probes across all providers.")
+    parser.add_argument("--per-company-concurrency", type=int, default=2, help="Max concurrent probes against any single provider company.")
+    parser.add_argument("--discovery-concurrency", type=int, default=12, help="Max concurrent endpoint-discovery (metadata) calls.")
+    parser.add_argument("--retry-delay", type=float, default=20.0, help="Seconds to defer a 429 before one retry (does not block a worker thread).")
     parser.add_argument("--recheck-rate-limited", action="store_true", help="Re-probe (model,endpoint) pairs previously recorded as rate_limited.")
     parser.add_argument("--soft-stop-usd", type=float, default=0.50)
     args = parser.parse_args()
@@ -168,59 +245,28 @@ def main():
     done = already_probed(con, args.recheck_rate_limited)
     client = make_client()
 
-    print(f"Discovering endpoints for {len(models)} models...", flush=True)
-    jobs = []  # (model_id, endpoint)
-    for model_id in models:
-        endpoints, disc_err = discover_endpoints(client, model_id)
-        if disc_err:
-            print(f"  {model_id}: endpoint discovery failed: {disc_err}", flush=True)
-            continue
-        for endpoint in endpoints:
-            if (model_id, endpoint) in done:
-                continue
-            jobs.append((model_id, endpoint))
-    print(f"Prepared {len(jobs)} probe jobs (skipped {len(done)} already recorded).", flush=True)
+    print(f"Discovering endpoints for {len(models)} models (concurrency={args.discovery_concurrency})...", flush=True)
+    all_jobs = discover_all(client, models, args.discovery_concurrency)
+    jobs = [(m, e) for m, e in all_jobs if (m, e) not in done]
+    print(f"Prepared {len(jobs)} probe jobs (skipped {len(all_jobs) - len(jobs)} already recorded).", flush=True)
 
     lock = threading.Lock()
-    endpoint_tags = sorted({endpoint for _, endpoint in jobs})
-    semaphores = {tag: threading.Semaphore(args.per_provider_concurrency) for tag in endpoint_tags}
-    total_cost = 0.0
-    next_job = 0
-    futures = {}
 
-    def run_job(job):
-        model_id, endpoint = job
-        with semaphores[endpoint]:
-            return probe_endpoint(client, model_id, endpoint, args.retry_delay)
+    def on_result(model_id, endpoint, result, running_cost):
+        record(con, lock, model_id, endpoint, result)
+        print(
+            f"{model_id:50} {endpoint:20} status={result['status']:14} cost=${running_cost:.6f}",
+            flush=True,
+        )
 
-    def submit_more(executor):
-        nonlocal next_job
-        while next_job < len(jobs) and len(futures) < args.concurrency and total_cost < args.soft_stop_usd:
-            job = jobs[next_job]
-            next_job += 1
-            future = executor.submit(run_job, job)
-            futures[future] = job
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
-        submit_more(executor)
-        while futures:
-            done_futures, _ = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
-            for future in done_futures:
-                model_id, endpoint = futures.pop(future)
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    result = {"status": "error", "status_code": None, "cost": 0, "provider_name": None, "notes": repr(exc)}
-                total_cost += result["cost"] or 0
-                record(con, lock, model_id, endpoint, result)
-                print(
-                    f"{model_id:50} {endpoint:20} status={result['status']:14} cost=${total_cost:.6f}",
-                    flush=True,
-                )
-            submit_more(executor)
-            if total_cost >= args.soft_stop_usd and not futures:
-                print(f"Soft stop reached: ${total_cost:.6f}", flush=True)
-                break
+    total_cost = run_sweep(
+        client, jobs,
+        concurrency=args.concurrency,
+        per_company_concurrency=args.per_company_concurrency,
+        retry_delay=args.retry_delay,
+        soft_stop_usd=args.soft_stop_usd,
+        on_result=on_result,
+    )
 
     con.close()
     print(f"Done. Total probe cost: ${total_cost:.6f}")
