@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "model-results.sqlite"
 
@@ -303,6 +303,37 @@ def init_db(con: sqlite3.Connection) -> None:
             import_mode TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS model_catalog (
+            model_id TEXT PRIMARY KEY,
+            publisher TEXT NOT NULL,
+            name TEXT,
+            context_length INTEGER,
+            prompt_per_m REAL,
+            completion_per_m REAL,
+            is_moe INTEGER,
+            total_params_b REAL,
+            active_params_b REAL,
+            supports_reasoning INTEGER,
+            modality TEXT,
+            hugging_face_id TEXT,
+            description TEXT,
+            captured_at TEXT NOT NULL,
+            raw_json TEXT NOT NULL CHECK(json_valid(raw_json))
+        );
+
+        CREATE TABLE IF NOT EXISTS zdr_probes (
+            probe_id INTEGER PRIMARY KEY,
+            model_id TEXT NOT NULL REFERENCES model_catalog(model_id),
+            endpoint TEXT NOT NULL,
+            provider_name TEXT,
+            status TEXT NOT NULL,
+            status_code INTEGER,
+            cost REAL,
+            checked_at TEXT NOT NULL,
+            notes TEXT,
+            UNIQUE(model_id, endpoint)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_results_lane_score ON results(benchmark_lane, score DESC);
         CREATE INDEX IF NOT EXISTS idx_results_model_task ON results(requested_model, endpoint, task_id);
         CREATE INDEX IF NOT EXISTS idx_results_cost ON results(total_cost);
@@ -315,6 +346,10 @@ def init_db(con: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_calls_generation ON model_calls(generation_id);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_raw_source ON raw_rows(source_path, source_line);
         CREATE INDEX IF NOT EXISTS idx_endpoint_model ON endpoint_snapshots(model, endpoint, captured_at);
+        CREATE INDEX IF NOT EXISTS idx_catalog_publisher ON model_catalog(publisher);
+        CREATE INDEX IF NOT EXISTS idx_catalog_moe ON model_catalog(is_moe);
+        CREATE INDEX IF NOT EXISTS idx_zdr_probes_model ON zdr_probes(model_id, status);
+        CREATE INDEX IF NOT EXISTS idx_zdr_probes_status ON zdr_probes(status);
         """
     )
     con.execute(
