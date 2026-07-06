@@ -79,6 +79,25 @@ TASK_IDS = [
 TASKS = [t for t in bench.TASKS if t.task_id in TASK_IDS]
 
 
+def _is_degenerate_reasoning_loop(err, text, data):
+    """True if the call burned its whole budget on reasoning with no visible
+    answer -- a degenerate greedy-decoding repetition loop, not a case that
+    just needed more room. Observed live with qwen/qwen3.5-35b-a3b: reasoning
+    tokens scaled with the token cap across 1800/3200/6000 and always
+    consumed the entire budget, with the reasoning trace showing a verbatim
+    repeating loop rather than genuine (if verbose) thinking.
+    """
+    if err or text:
+        return False
+    choice = (data.get("choices") or [{}])[0]
+    if choice.get("finish_reason") != "length":
+        return False
+    usage = data.get("usage") or {}
+    completion_tokens = usage.get("completion_tokens") or 0
+    reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+    return bool(completion_tokens) and reasoning_tokens / completion_tokens >= 0.8
+
+
 def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
     provider_preferences = {"order": [endpoint], "allow_fallbacks": False, "zdr": True}
     request_params = {
@@ -95,8 +114,30 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
         temperature=request_params["temperature"],
         provider=request_params["provider"],
     )
-    generation_id = data.get("id")
     text = chat_text(data)
+    repetition_penalty_retry = False
+    if _is_degenerate_reasoning_loop(err, text, data):
+        # A small repetition_penalty reliably breaks this loop (verified live:
+        # 1.1 works, 1.05 doesn't) without changing temperature=0 -- and
+        # therefore comparability -- for the overwhelming majority of calls
+        # that never hit this pathology.
+        retry_params = dict(request_params, repetition_penalty=1.1)
+        retry_data, retry_elapsed, retry_err = send_chat(
+            client,
+            model=retry_params["model"],
+            messages=[{"role": "user", "content": task.prompt}],
+            max_tokens=retry_params["max_tokens"],
+            temperature=retry_params["temperature"],
+            provider=retry_params["provider"],
+            repetition_penalty=retry_params["repetition_penalty"],
+        )
+        retry_text = chat_text(retry_data)
+        if not retry_err and retry_text:
+            data, elapsed, err, text = retry_data, elapsed + retry_elapsed, retry_err, retry_text
+            request_params = retry_params
+            repetition_penalty_retry = True
+
+    generation_id = data.get("id")
     usage = data.get("usage") or {}
     prompt_details = usage.get("prompt_tokens_details") or {}
     completion_details = usage.get("completion_tokens_details") or {}
@@ -125,6 +166,7 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
         "endpoint": endpoint,
         "request_params": request_params,
         "provider_preferences": provider_preferences,
+        "repetition_penalty_retry": repetition_penalty_retry,
         "task_id": task.task_id,
         "category": task.category,
         "repetition": rep,
