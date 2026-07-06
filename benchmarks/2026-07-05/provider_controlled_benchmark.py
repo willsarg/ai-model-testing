@@ -79,6 +79,27 @@ TASK_IDS = [
 TASKS = [t for t in bench.TASKS if t.task_id in TASK_IDS]
 
 
+RESERVED_FOR_ANSWER_TOKENS = 1500
+MIN_REASONING_TOKENS = 256
+
+
+def reasoning_budget(max_tokens):
+    """Cap the reasoning phase to a fixed budget, reserving guaranteed room
+    for the visible answer.
+
+    OpenRouter's own docs say max_tokens must be strictly greater than
+    reasoning.max_tokens "to ensure there are tokens available for the final
+    response after thinking." Without an explicit reasoning cap,
+    reasoning.effort (the default) sizes its budget as a *ratio* of
+    max_tokens (0.8 for "high", 0.95 for "max"/"xhigh") -- so raising
+    max_tokens alone doesn't guarantee headroom for the answer, it just
+    raises the reasoning budget proportionally too. That's exactly the
+    scaling behavior observed live: reasoning tokens went 1900->2920->5280 as
+    max_tokens rose 1800->3200->6000, always consuming ~90%+ of it.
+    """
+    return max(MIN_REASONING_TOKENS, max_tokens - RESERVED_FOR_ANSWER_TOKENS)
+
+
 def _is_degenerate_reasoning_loop(err, text, data):
     """True if the call burned its whole budget on reasoning with no visible
     answer -- a degenerate greedy-decoding repetition loop, not a case that
@@ -105,6 +126,7 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
         "max_tokens": max_tokens,
         "temperature": 0,
         "provider": provider_preferences,
+        "reasoning": {"max_tokens": reasoning_budget(max_tokens)},
     }
     data, elapsed, err = send_chat(
         client,
@@ -113,6 +135,7 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
         max_tokens=request_params["max_tokens"],
         temperature=request_params["temperature"],
         provider=request_params["provider"],
+        reasoning=request_params["reasoning"],
     )
     text = chat_text(data)
     repetition_penalty_retry = False
@@ -120,8 +143,14 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
         # A small repetition_penalty reliably breaks this loop (verified live:
         # 1.1 works, 1.05 doesn't) without changing temperature=0 -- and
         # therefore comparability -- for the overwhelming majority of calls
-        # that never hit this pathology.
-        retry_params = dict(request_params, repetition_penalty=1.1)
+        # that never hit this pathology. The retry drops the explicit
+        # reasoning cap rather than inheriting it: live-tested, capping
+        # reasoning.max_tokens changes the decoding path enough that
+        # repetition_penalty=1.1 no longer reliably breaks the loop combined
+        # with it (still hit finish_reason=length, empty text). Reproduce the
+        # exact configuration that was proven to work instead.
+        retry_params = {k: v for k, v in request_params.items() if k != "reasoning"}
+        retry_params["repetition_penalty"] = 1.1
         retry_data, retry_elapsed, retry_err = send_chat(
             client,
             model=retry_params["model"],

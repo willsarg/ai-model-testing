@@ -42,6 +42,31 @@ def _usage(completion_tokens, reasoning_tokens):
 
 
 # ---------------------------------------------------------------------------
+# reasoning_budget
+# ---------------------------------------------------------------------------
+
+
+def test_reasoning_budget_reserves_fixed_floor_for_the_answer(mod):
+    assert mod.reasoning_budget(4096) == 4096 - mod.RESERVED_FOR_ANSWER_TOKENS
+    assert mod.reasoning_budget(6000) == 6000 - mod.RESERVED_FOR_ANSWER_TOKENS
+
+
+def test_reasoning_budget_scales_with_max_tokens_not_a_fixed_ratio(mod):
+    # The bug this replaces: reasoning.effort sizes its budget as a RATIO of
+    # max_tokens, so raising max_tokens alone raises the reasoning budget
+    # proportionally too. An absolute reserve must NOT do that -- the gap
+    # between max_tokens and the reasoning budget should stay constant.
+    low = mod.reasoning_budget(4096)
+    high = mod.reasoning_budget(6000)
+    assert high - low == 6000 - 4096
+
+
+def test_reasoning_budget_has_a_floor_for_small_max_tokens(mod):
+    assert mod.reasoning_budget(500) == mod.MIN_REASONING_TOKENS
+    assert mod.reasoning_budget(0) == mod.MIN_REASONING_TOKENS
+
+
+# ---------------------------------------------------------------------------
 # _is_degenerate_reasoning_loop
 # ---------------------------------------------------------------------------
 
@@ -119,6 +144,11 @@ def test_call_route_retries_with_repetition_penalty_on_degenerate_loop(mod, monk
     assert row["request_params"]["repetition_penalty"] == 1.1
     _, retry_kwargs = send_chat_mock.call_args
     assert retry_kwargs["repetition_penalty"] == 1.1
+    # Live-verified: capping reasoning.max_tokens changes the decoding path
+    # enough that repetition_penalty=1.1 no longer reliably recovers combined
+    # with it. The retry must drop the reasoning cap, not inherit it.
+    assert "reasoning" not in retry_kwargs
+    assert "reasoning" not in row["request_params"]
 
 
 def test_call_route_keeps_original_row_when_retry_also_truncates(mod, monkeypatch):
@@ -165,3 +195,21 @@ def test_call_route_does_not_retry_on_ordinary_success(mod, monkeypatch):
 
     assert send_chat_mock.call_count == 1
     assert row["repetition_penalty_retry"] is False
+
+
+def test_call_route_sends_explicit_reasoning_budget(mod, monkeypatch):
+    ok_response = {
+        "id": "gen-1",
+        "model": "m",
+        "choices": [{"finish_reason": "stop", "message": {"content": "an answer"}}],
+        "usage": _usage(200, 50),
+    }
+    send_chat_mock = MagicMock(return_value=(ok_response, 5.0, None))
+    monkeypatch.setattr(mod, "send_chat", send_chat_mock)
+    monkeypatch.setattr(mod, "fetch_generation", lambda client, gen_id: {"finish_reason": "stop"})
+
+    row = mod.call_route(MagicMock(), "g", "m", "e", FakeTask(), 1, 4096)
+
+    _, kwargs = send_chat_mock.call_args
+    assert kwargs["reasoning"] == {"max_tokens": mod.reasoning_budget(4096)}
+    assert row["request_params"]["reasoning"] == {"max_tokens": mod.reasoning_budget(4096)}
