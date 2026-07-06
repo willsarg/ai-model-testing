@@ -25,9 +25,10 @@ class DummyResp:
 
 
 class StatusError(Exception):
-    def __init__(self, status_code: int, message: str = "boom") -> None:
+    def __init__(self, status_code: int, message: str = "boom", body: str | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.body = body
 
 
 def make_send_stub(side_effects):
@@ -159,6 +160,76 @@ def test_send_chat_transport_error_no_status_code(monkeypatch):
     assert err == repr(exc)
     assert err.startswith("ValueError")
     assert data == {}
+    sleep_mock.assert_not_called()
+
+
+def test_send_chat_recovers_masked_error_from_response_body(monkeypatch):
+    # Observed live: Google Vertex returns HTTP 200 with a body that itself
+    # encodes a provider error. The SDK can't unmarshal that into a
+    # ChatCompletion and raises with status_code=200 (the genuine wire
+    # status), which would otherwise mask a retryable 502 as a non-retryable
+    # "success" status.
+    sleep_mock = MagicMock()
+    monkeypatch.setattr(oc.time, "sleep", sleep_mock)
+
+    body = '{"error": {"code": 502, "message": "Provider returned error... response"}}'
+    expected = {"choices": [{"message": {"content": "ok"}}]}
+    client = MagicMock()
+    client.chat.send = make_send_stub(
+        [StatusError(200, "Response validation failed", body=body), expected]
+    )
+
+    data, elapsed, err = oc.send_chat(client, model="m", messages=[])
+
+    assert client.chat.send.call_count == 2
+    assert data == expected
+    assert err is None
+    sleep_mock.assert_called_once()
+
+
+def test_send_chat_masked_error_exhausts_retries_as_502(monkeypatch):
+    sleep_mock = MagicMock()
+    monkeypatch.setattr(oc.time, "sleep", sleep_mock)
+
+    body = '{"error": {"code": 502, "message": "Provider returned error... response"}}'
+    client = MagicMock()
+    client.chat.send = make_send_stub([StatusError(200, body=body)] * 4)
+
+    data, elapsed, err = oc.send_chat(client, model="m", messages=[], attempts=4)
+
+    assert client.chat.send.call_count == 4
+    assert err == "HTTP 502"
+    assert data == {"error": {"message": "boom", "code": 502}}
+
+
+def test_send_chat_status_200_without_error_body_stays_unretried(monkeypatch):
+    # A genuine (if strange) status_code=200 exception with no parseable
+    # embedded error should not be misclassified as retryable, and should not
+    # crash on a missing/malformed body.
+    sleep_mock = MagicMock()
+    monkeypatch.setattr(oc.time, "sleep", sleep_mock)
+
+    client = MagicMock()
+    client.chat.send = make_send_stub([StatusError(200, "weird", body=None)])
+
+    data, elapsed, err = oc.send_chat(client, model="m", messages=[])
+
+    assert client.chat.send.call_count == 1
+    assert err == "HTTP 200"
+    sleep_mock.assert_not_called()
+
+
+def test_send_chat_status_200_with_non_json_body_stays_unretried(monkeypatch):
+    sleep_mock = MagicMock()
+    monkeypatch.setattr(oc.time, "sleep", sleep_mock)
+
+    client = MagicMock()
+    client.chat.send = make_send_stub([StatusError(200, "weird", body="not json")])
+
+    data, elapsed, err = oc.send_chat(client, model="m", messages=[])
+
+    assert client.chat.send.call_count == 1
+    assert err == "HTTP 200"
     sleep_mock.assert_not_called()
 
 

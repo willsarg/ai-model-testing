@@ -14,6 +14,7 @@ error surfaced under ``data["error"]``), or ``repr(exc)`` on a transport failure
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from typing import Any
@@ -44,8 +45,42 @@ def make_client(api_key: str | None = None, timeout_ms: int = 120_000) -> OpenRo
     return OpenRouter(api_key=key, timeout_ms=timeout_ms)
 
 
+def _body_error_code(exc: Exception) -> int | None:
+    """Recover a provider error code embedded in a response body.
+
+    Some providers (observed with Google Vertex) return HTTP 200 with a
+    malformed body that itself encodes the real failure, e.g.
+    ``{"error": {"code": 502, "message": "..."}}``. The SDK can't unmarshal
+    that into a ChatCompletion and raises ``ResponseValidationError`` whose
+    ``.status_code`` is the genuine (but misleading) wire status of 200 --
+    masking a retryable 502 as a non-retryable success-looking status. Read
+    the embedded code from ``exc.body`` (the raw response text the SDK's
+    ``OpenRouterError`` base class stores) so retry classification isn't
+    fooled by it.
+    """
+    body = getattr(exc, "body", None)
+    if not body:
+        return None
+    try:
+        parsed = json.loads(body)
+    except (TypeError, ValueError):
+        return None
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    if not isinstance(error, dict):
+        return None
+    try:
+        return int(error.get("code"))
+    except (TypeError, ValueError):
+        return None
+
+
 def _status_code(exc: Exception) -> int | None:
-    return getattr(exc, "status_code", None)
+    status = getattr(exc, "status_code", None)
+    if status is None or status < 400:
+        body_code = _body_error_code(exc)
+        if body_code is not None:
+            return body_code
+    return status
 
 
 def _error_data(exc: Exception, status: int | None) -> dict[str, Any]:
