@@ -19,11 +19,29 @@ import os
 import time
 from typing import Any
 
-from openrouter import OpenRouter
+from openrouter import OpenRouter, RetryConfig
+from openrouter.utils.retries import BackoffStrategy
 
 # SDK error wrappers carry a ``.status_code``; these are the transient ones worth
-# retrying (the SDK also retries some internally, but we mirror the old behavior).
+# retrying. This module owns 100% of the retry policy (see _NO_RETRY below) --
+# these are OUR retryable statuses, not a mirror of any SDK-internal behavior.
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+
+# The SDK's default retry_config silently retries 5XX/connection errors inside
+# a single client.chat.send() call, with exponential backoff up to 60s between
+# attempts, for up to `max_elapsed_time` (its default: 3,600,000ms -- a full
+# hour) -- entirely invisible to send_chat's own attempts/backoff_base. That's
+# real stacking: a persistently-erroring endpoint can silently occupy a worker
+# thread for up to an hour before send_chat ever sees an exception, on top of
+# whatever retries send_chat then does itself. Observed live: a 28-minute,
+# 0%-CPU "hang" on z-ai/glm-5.2 via wafer/fp4 that was diagnosed as a wedged
+# connection was almost certainly this backoff loop instead (0% CPU is exactly
+# what a blocking time.sleep() between retries looks like from outside).
+# strategy="none" makes the SDK's retry() call the request function exactly
+# once and return, regardless of the (otherwise-unused) backoff parameters --
+# so send_chat's own attempts/backoff_base is the only retry logic that ever
+# runs, and every retry decision is visible to and made by our own code.
+_NO_RETRY = RetryConfig("none", BackoffStrategy(0, 0, 0, 0), False)
 
 # Kwargs the old harnesses put in the request body that the SDK's chat.send does
 # not accept. ``include_reasoning`` has no chat.send equivalent (reasoning echo is
@@ -34,15 +52,16 @@ _UNSUPPORTED_CHAT_PARAMS = {"include_reasoning"}
 def make_client(api_key: str | None = None, timeout_ms: int = 120_000) -> OpenRouter:
     """Construct an SDK client from an explicit key or ``OPENROUTER_API_KEY``.
 
-    ``timeout_ms`` bounds every HTTP call the client makes. Without it a wedged
-    provider connection blocks the calling thread forever instead of surfacing
-    as a (retryable) row error -- observed live with z-ai/glm-5.2 via
-    wafer/fp4, which hung indefinitely at 0% CPU under concurrent load.
+    ``timeout_ms`` bounds every individual HTTP attempt. ``retry_config`` is
+    pinned to ``_NO_RETRY`` so the SDK never silently retries on its own --
+    see ``_NO_RETRY`` for why that matters. Together these mean one HTTP
+    attempt, capped at ``timeout_ms``, full stop -- no attempt (SDK-internal
+    or ours) can silently run longer than that.
     """
     key = api_key or os.environ.get("OPENROUTER_API_KEY")
     if not key:
         raise SystemExit("OPENROUTER_API_KEY is missing. Add it to .env or export it.")
-    return OpenRouter(api_key=key, timeout_ms=timeout_ms)
+    return OpenRouter(api_key=key, timeout_ms=timeout_ms, retry_config=_NO_RETRY)
 
 
 def _body_error_code(exc: Exception) -> int | None:

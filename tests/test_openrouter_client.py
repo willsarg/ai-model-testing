@@ -352,9 +352,10 @@ def test_make_client_returns_instance_with_key(monkeypatch):
     stub_instances = []
 
     class StubOpenRouter:
-        def __init__(self, api_key: str, timeout_ms: int | None = None) -> None:
+        def __init__(self, api_key: str, timeout_ms: int | None = None, retry_config=None) -> None:
             self.api_key = api_key
             self.timeout_ms = timeout_ms
+            self.retry_config = retry_config
             stub_instances.append(self)
 
     monkeypatch.setattr(oc, "OpenRouter", StubOpenRouter)
@@ -365,6 +366,10 @@ def test_make_client_returns_instance_with_key(monkeypatch):
     assert isinstance(client, StubOpenRouter)
     assert client.api_key == "test-key"
     assert client.timeout_ms == 120_000
+    # The SDK must never retry silently on its own -- send_chat's own
+    # attempts/backoff_base is the only retry logic that should ever run.
+    assert client.retry_config is oc._NO_RETRY
+    assert client.retry_config.strategy == "none"
     assert stub_instances == [client]
 
 
