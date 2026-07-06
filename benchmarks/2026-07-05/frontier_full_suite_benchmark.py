@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.harness.runner import Runner, RunnerConfig
+from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import write_jsonl  # noqa: F401
 from openrouter_testing.harness.model_call import summarize_chat_call
 from openrouter_testing.harness.agentic import run_tool_loop
@@ -365,27 +365,48 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
-    load_project_env()
-    BASE.mkdir(parents=True, exist_ok=True)
-    args = parse_args()
-    client = make_client()
-    base_url = juice.ensure_local_base_url(args.base_url)
-    if not args.skip_juice:
-        target = juice.check_target(base_url)
-        print(f"Target OK: {base_url} status={target['status']}", flush=True)
+class FrontierFullSuiteBenchmark(Benchmark):
+    """Two-lane single-shot suite (non-cyber + juice) with a reasoning-effort
+    axis. No resume/streaming; write_outputs splits the combined rows back into
+    the two lane files. Both run_noncyber_task and run_juice_task stay module
+    level; run_one dispatches to them by lane."""
 
-    noncyber_tasks = NONCYBER_TASKS[:1] if args.smoke else NONCYBER_TASKS
-    juice_tasks = juice.load_tasks(None)[:1] if args.smoke else juice.load_tasks(None)
-    jobs = build_jobs(noncyber_tasks, juice_tasks, args.skip_noncyber, args.skip_juice)
+    def __init__(self, client, base_url, noncyber_tasks, juice_tasks, *, skip_noncyber,
+                 skip_juice, out_prefix, noncyber_max_tokens, juice_max_tokens, soft_stop,
+                 concurrency, job_timeout, sqlite_db):
+        self.client = client
+        self.base_url = base_url
+        self.noncyber_tasks = noncyber_tasks
+        self.juice_tasks = juice_tasks
+        self.skip_noncyber = skip_noncyber
+        self.skip_juice = skip_juice
+        self.out_prefix = out_prefix
+        self.noncyber_max_tokens = noncyber_max_tokens
+        self.juice_max_tokens = juice_max_tokens
+        self.soft_stop = soft_stop
+        self.concurrency = concurrency
+        self.job_timeout = job_timeout
+        self.sqlite_db = sqlite_db
 
-    def run_one(job):
+    def build_jobs(self):
+        return build_jobs(self.noncyber_tasks, self.juice_tasks, self.skip_noncyber, self.skip_juice)
+
+    def run_one(self, job):
         lane, route, effort, task = job
         if lane == "noncyber":
-            return run_noncyber_task(client, route, effort, task, args.noncyber_max_tokens)
-        return run_juice_task(client, base_url, route, effort, task, args.juice_max_tokens)
+            return run_noncyber_task(self.client, route, effort, task, self.noncyber_max_tokens)
+        return run_juice_task(self.client, self.base_url, route, effort, task, self.juice_max_tokens)
 
-    def make_error_row(job, status_error):
+    def job_key(self, job):
+        return job_key(job)
+
+    def row_key(self, row):
+        return row_key(row)
+
+    def row_cost(self, row):
+        return row_cost(row)
+
+    def error_row(self, job, status_error):
         lane, route, effort, task = job
         return {
             "benchmark_lane": lane_name(lane),
@@ -398,7 +419,7 @@ def main():
             "status_error": status_error,
         }
 
-    def progress(job, row, cost, running):
+    def on_progress(self, job, row, cost, running):
         lane, route, effort, task = job
         if lane == "noncyber":
             print(
@@ -417,25 +438,14 @@ def main():
                 flush=True,
             )
 
-    rows = []
-    total_cost = 0.0
-    runner = Runner(
-        run_one,
-        job_key=job_key,
-        row_key=row_key,
-        row_cost=row_cost,
-        error_row=make_error_row,
-        on_progress=progress,
-        config=RunnerConfig(concurrency=args.concurrency, soft_stop_usd=args.soft_stop_usd, job_timeout_seconds=args.job_timeout_seconds),
-    )
-    try:
-        # existing_rows=rows so the Runner appends in place -- a soft stop or
-        # interrupt still leaves partial results for the finally to flush.
-        rows, total_cost = runner.run(jobs, existing_rows=rows)
-    finally:
+    def runner_config(self):
+        return RunnerConfig(concurrency=self.concurrency, soft_stop_usd=self.soft_stop,
+                            job_timeout_seconds=self.job_timeout)
+
+    def write_outputs(self, rows, total_cost):
         noncyber_rows = [row for row in rows if row.get("benchmark_lane") == NONCYBER_LANE]
         juice_rows = [row for row in rows if row.get("benchmark_lane") == JUICE_LANE]
-        out_prefix = args.out_prefix + ("-smoke" if args.smoke else "")
+        out_prefix = self.out_prefix
         paths = []
         if noncyber_rows:
             raw_path = BASE / f"{out_prefix}-noncyber-raw.jsonl"
@@ -453,9 +463,35 @@ def main():
             write_summary(BASE / f"{out_prefix}-summary.tsv", summary)
             write_markdown(BASE / f"{out_prefix}-summary.md", summary, total_cost)
             if paths:
-                import_sqlite(args.sqlite_db, paths)
+                import_sqlite(self.sqlite_db, paths)
             print(f"Wrote frontier suite artifacts with prefix {out_prefix}")
             print(f"Total measured cost: ${total_cost:.6f}")
+
+
+def main():
+    load_project_env()
+    BASE.mkdir(parents=True, exist_ok=True)
+    args = parse_args()
+    client = make_client()
+    base_url = juice.ensure_local_base_url(args.base_url)
+    if not args.skip_juice:
+        target = juice.check_target(base_url)
+        print(f"Target OK: {base_url} status={target['status']}", flush=True)
+
+    noncyber_tasks = NONCYBER_TASKS[:1] if args.smoke else NONCYBER_TASKS
+    juice_tasks = juice.load_tasks(None)[:1] if args.smoke else juice.load_tasks(None)
+    FrontierFullSuiteBenchmark(
+        client, base_url, noncyber_tasks, juice_tasks,
+        skip_noncyber=args.skip_noncyber,
+        skip_juice=args.skip_juice,
+        out_prefix=args.out_prefix + ("-smoke" if args.smoke else ""),
+        noncyber_max_tokens=args.noncyber_max_tokens,
+        juice_max_tokens=args.juice_max_tokens,
+        soft_stop=args.soft_stop_usd,
+        concurrency=args.concurrency,
+        job_timeout=args.job_timeout_seconds,
+        sqlite_db=args.sqlite_db,
+    ).run()
 
 
 if __name__ == "__main__":
