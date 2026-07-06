@@ -21,6 +21,7 @@ from openrouter_testing.openrouter_client import (
     chat_text,
     fetch_generation,
     get_credit_balance,
+    is_retry_worthy,
     make_client,
     send_chat,
 )
@@ -392,25 +393,6 @@ def row_job_key(row):
 
 def row_cost(row):
     return float(row.get("total_cost") or row.get("cost") or row.get("total_cost_meta") or 0)
-
-
-def is_retry_worthy(status_error):
-    """True if a row's status_error is plausibly transient and worth one retry.
-
-    HTTP 429 (rate limit) and 5xx are transient. Other 4xx client errors (bad
-    request, auth, not found) will fail identically again, so retrying them
-    would just spend money for the same result. Non-HTTP errors (timeouts,
-    connection resets) are also worth one retry.
-    """
-    if not status_error:
-        return False
-    if status_error.startswith("HTTP "):
-        try:
-            code = int(status_error.split()[1])
-        except (IndexError, ValueError):
-            return True
-        return code == 429 or code >= 500
-    return True
 
 
 def response_error_status(response_error):

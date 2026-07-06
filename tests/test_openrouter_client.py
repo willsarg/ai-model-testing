@@ -163,6 +163,62 @@ def test_send_chat_transport_error_no_status_code(monkeypatch):
     sleep_mock.assert_not_called()
 
 
+def test_send_chat_retries_malformed_2xx_without_embedded_code(monkeypatch):
+    # A provider can return HTTP 200 with a body the SDK cannot unmarshal and
+    # that carries NO embedded error code (e.g. a truncated response: "EOF
+    # while parsing"). That surfaces as status 200 with no recoverable code.
+    # It is a transient provider glitch, not a client error, so send_chat must
+    # retry it rather than record it as a terminal "HTTP 200".
+    sleep_mock = MagicMock()
+    monkeypatch.setattr(oc.time, "sleep", sleep_mock)
+
+    expected = {"choices": [{"message": {"content": "ok"}}]}
+    client = MagicMock()
+    client.chat.send = make_send_stub(
+        [StatusError(200, "Response validation failed: EOF while parsing", body="not json at all"), expected]
+    )
+
+    data, elapsed, err = oc.send_chat(client, model="m", messages=[])
+
+    assert client.chat.send.call_count == 2
+    assert data == expected
+    assert err is None
+    sleep_mock.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# is_retry_worthy -- single source of truth shared by the harnesses.
+# ---------------------------------------------------------------------------
+
+
+def test_is_retry_worthy_none_and_empty():
+    assert oc.is_retry_worthy(None) is False
+    assert oc.is_retry_worthy("") is False
+
+
+def test_is_retry_worthy_429_and_5xx():
+    assert oc.is_retry_worthy("HTTP 429") is True
+    for code in (500, 502, 503, 504, 599):
+        assert oc.is_retry_worthy(f"HTTP {code}") is True
+
+
+def test_is_retry_worthy_genuine_4xx_is_terminal():
+    for code in (400, 401, 403, 404, 422):
+        assert oc.is_retry_worthy(f"HTTP {code}") is False
+
+
+def test_is_retry_worthy_anomalous_2xx_3xx_is_transient():
+    # A "successful" wire status that still produced an error string means the
+    # body could not be parsed -- transient, retry it. This is the HTTP 200 fix.
+    for code in (200, 204, 301, 302):
+        assert oc.is_retry_worthy(f"HTTP {code}") is True
+
+
+def test_is_retry_worthy_unparseable_and_transport_default_to_retry():
+    assert oc.is_retry_worthy("HTTP") is True
+    assert oc.is_retry_worthy("TimeoutError('timed out')") is True
+
+
 def test_send_chat_recovers_masked_error_from_response_body(monkeypatch):
     # Observed live: Google Vertex returns HTTP 200 with a body that itself
     # encodes a provider error. The SDK can't unmarshal that into a
@@ -202,35 +258,36 @@ def test_send_chat_masked_error_exhausts_retries_as_502(monkeypatch):
     assert data == {"error": {"message": "boom", "code": 502}}
 
 
-def test_send_chat_status_200_without_error_body_stays_unretried(monkeypatch):
-    # A genuine (if strange) status_code=200 exception with no parseable
-    # embedded error should not be misclassified as retryable, and should not
-    # crash on a missing/malformed body.
+def test_send_chat_status_200_no_body_is_retried_then_surfaces(monkeypatch):
+    # A status_code=200 exception with no parseable embedded error is a
+    # malformed/truncated response -> transient -> retried (the HTTP 200 fix).
+    # If every attempt fails it still surfaces as "HTTP 200", and must not
+    # crash on a missing body.
     sleep_mock = MagicMock()
     monkeypatch.setattr(oc.time, "sleep", sleep_mock)
 
     client = MagicMock()
-    client.chat.send = make_send_stub([StatusError(200, "weird", body=None)])
+    client.chat.send = make_send_stub([StatusError(200, "weird", body=None)] * 3)
 
-    data, elapsed, err = oc.send_chat(client, model="m", messages=[])
+    data, elapsed, err = oc.send_chat(client, model="m", messages=[], attempts=3)
 
-    assert client.chat.send.call_count == 1
+    assert client.chat.send.call_count == 3
     assert err == "HTTP 200"
-    sleep_mock.assert_not_called()
+    assert sleep_mock.call_count == 2
 
 
-def test_send_chat_status_200_with_non_json_body_stays_unretried(monkeypatch):
+def test_send_chat_status_200_non_json_body_is_retried_then_surfaces(monkeypatch):
     sleep_mock = MagicMock()
     monkeypatch.setattr(oc.time, "sleep", sleep_mock)
 
     client = MagicMock()
-    client.chat.send = make_send_stub([StatusError(200, "weird", body="not json")])
+    client.chat.send = make_send_stub([StatusError(200, "weird", body="not json")] * 3)
 
-    data, elapsed, err = oc.send_chat(client, model="m", messages=[])
+    data, elapsed, err = oc.send_chat(client, model="m", messages=[], attempts=3)
 
-    assert client.chat.send.call_count == 1
+    assert client.chat.send.call_count == 3
     assert err == "HTTP 200"
-    sleep_mock.assert_not_called()
+    assert sleep_mock.call_count == 2
 
 
 # ---------------------------------------------------------------------------

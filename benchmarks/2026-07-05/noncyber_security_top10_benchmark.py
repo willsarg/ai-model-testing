@@ -14,7 +14,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.openrouter_client import make_client
+from openrouter_testing.openrouter_client import is_retry_worthy, make_client
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -97,18 +97,6 @@ def row_key(row):
 
 def row_cost(row):
     return float(row.get("cost") or row.get("total_cost_meta") or 0)
-
-
-def is_retry_worthy(status_error):
-    if not status_error:
-        return False
-    if status_error.startswith("HTTP "):
-        try:
-            code = int(status_error.split()[1])
-        except (IndexError, ValueError):
-            return True
-        return code == 429 or code >= 500
-    return True
 
 
 def is_row_done(row):

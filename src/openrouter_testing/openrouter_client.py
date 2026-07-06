@@ -106,6 +106,48 @@ def _error_data(exc: Exception, status: int | None) -> dict[str, Any]:
     return {"error": {"message": str(exc), "code": status}}
 
 
+def _is_retryable_status(status: int | None) -> bool:
+    """Whether an HTTP status that surfaced as an *error* is worth retrying
+    inside send_chat/send_response.
+
+    ``status < 400`` here means the call raised despite a 2xx/3xx wire status --
+    i.e. the SDK could not unmarshal the body into a ChatCompletion (a
+    malformed or truncated response; see ``_body_error_code``). That is a
+    transient provider glitch, not a client error, so it is retried. Plus the
+    usual 429/5xx. Genuine 4xx client errors (other than 429) are terminal.
+    ``None`` (a transport error with no status) is NOT retried here -- that is
+    left to the resume layer via ``is_retry_worthy`` -- preserving existing
+    single-attempt behavior for transport failures.
+    """
+    if status is None:
+        return False
+    if status in RETRYABLE_STATUSES:
+        return True
+    return status < 400
+
+
+def is_retry_worthy(status_error: str | None) -> bool:
+    """Whether a recorded error *string* is plausibly transient and worth one
+    retry on a resumed run. Single source of truth shared by the harnesses.
+
+    Transient (True): HTTP 429, any 5xx, an anomalous 2xx/3xx that still raised
+    (a provider returning e.g. HTTP 200 with a malformed/truncated body
+    surfaces here as ``"HTTP 200"``), and non-HTTP transport failures
+    (timeouts, connection resets, captured as ``repr(exc)``).
+    Terminal (False): genuine 4xx client errors other than 429
+    (400/401/403/404/422/...), which fail identically on retry.
+    """
+    if not status_error:
+        return False
+    if status_error.startswith("HTTP "):
+        try:
+            code = int(status_error.split()[1])
+        except (IndexError, ValueError):
+            return True
+        return not (400 <= code < 500 and code != 429)
+    return True
+
+
 def send_chat(
     client: OpenRouter,
     *,
@@ -140,7 +182,7 @@ def send_chat(
             status = _status_code(exc)
             err = f"HTTP {status}" if status is not None else repr(exc)
             data = _error_data(exc, status) if status is not None else {}
-            if status in RETRYABLE_STATUSES and attempt < attempts - 1:
+            if _is_retryable_status(status) and attempt < attempts - 1:
                 time.sleep(backoff_base * (attempt + 1))
                 continue
             break
@@ -174,7 +216,7 @@ def send_response(
             status = _status_code(exc)
             err = f"HTTP {status}" if status is not None else repr(exc)
             data = _error_data(exc, status) if status is not None else {}
-            if status in RETRYABLE_STATUSES and attempt < attempts - 1:
+            if _is_retryable_status(status) and attempt < attempts - 1:
                 time.sleep(backoff_base * (attempt + 1))
                 continue
             break

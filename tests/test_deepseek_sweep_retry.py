@@ -55,6 +55,14 @@ def test_http_4xx_other_than_429_is_not_retry_worthy(mod):
         assert mod.is_retry_worthy(f"HTTP {code}") is False
 
 
+def test_anomalous_2xx_is_retry_worthy_via_shared_client_function(mod):
+    # is_retry_worthy is now imported from openrouter_client (single source of
+    # truth), so the HTTP 200 fix -- a malformed 2xx body is transient -- is
+    # visible through the harness module's re-exported name too.
+    assert mod.is_retry_worthy("HTTP 200") is True
+    assert mod.is_retry_worthy("HTTP 301") is True
+
+
 def test_malformed_http_status_defaults_to_retry_worthy(mod):
     # Can't parse a code out of it -- default to retrying rather than silently
     # dropping a possibly-transient failure.
