@@ -81,18 +81,27 @@ def status_code_of(err):
 
 
 def discover_endpoints(client, model_id):
+    """Return [(tag, max_completion_tokens), ...] for every endpoint hosting
+    this model. max_completion_tokens matters beyond ZDR/availability: a
+    request pinned to one endpoint (allow_fallbacks=False) with max_tokens
+    above that endpoint's actual completion cap gets rejected with "No
+    endpoints found" -- indistinguishable at a glance from a ZDR block, but a
+    completely different, avoidable problem. Observed live: qwen-2.5-7b-
+    instruct via together/fp8 (cap 2048) rejected a max_tokens=6000 request.
+    """
     author, slug = model_id.split("/", 1)
     try:
         r = client.endpoints.list(author=author, slug=slug).model_dump(by_alias=True)
     except Exception as exc:
         return [], repr(exc)
     endpoints = (r.get("data") or {}).get("endpoints") or []
-    return [e.get("tag") for e in endpoints if e.get("tag")], None
+    return [(e.get("tag"), e.get("max_completion_tokens")) for e in endpoints if e.get("tag")], None
 
 
 def discover_all(client, models, concurrency):
     """Discover endpoints for every model concurrently -- these are free
-    metadata calls, no reason to do them one at a time."""
+    metadata calls, no reason to do them one at a time. Returns
+    [(model_id, endpoint, max_completion_tokens), ...]."""
     jobs = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
         futures = {executor.submit(discover_endpoints, client, model_id): model_id for model_id in models}
@@ -102,8 +111,8 @@ def discover_all(client, models, concurrency):
             if disc_err:
                 print(f"  {model_id}: endpoint discovery failed: {disc_err}", flush=True)
                 continue
-            for endpoint in endpoints:
-                jobs.append((model_id, endpoint))
+            for endpoint, max_completion_tokens in endpoints:
+                jobs.append((model_id, endpoint, max_completion_tokens))
     return jobs
 
 
@@ -117,16 +126,17 @@ def already_probed(con, recheck_rate_limited):
     return done
 
 
-def record(con, lock, model_id, endpoint, result):
+def record(con, lock, model_id, endpoint, result, max_completion_tokens=None):
     with lock:
         con.execute(
             """
-            INSERT INTO zdr_probes (model_id, endpoint, provider_name, status, status_code, cost, checked_at, notes)
-            VALUES (:model_id, :endpoint, :provider_name, :status, :status_code, :cost, :checked_at, :notes)
+            INSERT INTO zdr_probes (model_id, endpoint, provider_name, status, status_code, max_completion_tokens, cost, checked_at, notes)
+            VALUES (:model_id, :endpoint, :provider_name, :status, :status_code, :max_completion_tokens, :cost, :checked_at, :notes)
             ON CONFLICT(model_id, endpoint) DO UPDATE SET
                 provider_name=excluded.provider_name, status=excluded.status,
-                status_code=excluded.status_code, cost=excluded.cost,
-                checked_at=excluded.checked_at, notes=excluded.notes
+                status_code=excluded.status_code,
+                max_completion_tokens=COALESCE(excluded.max_completion_tokens, zdr_probes.max_completion_tokens),
+                cost=excluded.cost, checked_at=excluded.checked_at, notes=excluded.notes
             """,
             {
                 "model_id": model_id,
@@ -134,6 +144,7 @@ def record(con, lock, model_id, endpoint, result):
                 "provider_name": result["provider_name"],
                 "status": result["status"],
                 "status_code": result["status_code"],
+                "max_completion_tokens": max_completion_tokens,
                 "cost": result["cost"],
                 "checked_at": datetime.now(timezone.utc).isoformat(),
                 "notes": result["notes"],
@@ -247,13 +258,14 @@ def main():
 
     print(f"Discovering endpoints for {len(models)} models (concurrency={args.discovery_concurrency})...", flush=True)
     all_jobs = discover_all(client, models, args.discovery_concurrency)
-    jobs = [(m, e) for m, e in all_jobs if (m, e) not in done]
+    endpoint_caps = {(m, e): cap for m, e, cap in all_jobs}
+    jobs = [(m, e) for m, e, _cap in all_jobs if (m, e) not in done]
     print(f"Prepared {len(jobs)} probe jobs (skipped {len(all_jobs) - len(jobs)} already recorded).", flush=True)
 
     lock = threading.Lock()
 
     def on_result(model_id, endpoint, result, running_cost):
-        record(con, lock, model_id, endpoint, result)
+        record(con, lock, model_id, endpoint, result, endpoint_caps.get((model_id, endpoint)))
         print(
             f"{model_id:50} {endpoint:20} status={result['status']:14} cost=${running_cost:.6f}",
             flush=True,

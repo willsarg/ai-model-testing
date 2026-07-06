@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "model-results.sqlite"
 
@@ -328,6 +328,7 @@ def init_db(con: sqlite3.Connection) -> None:
             provider_name TEXT,
             status TEXT NOT NULL,
             status_code INTEGER,
+            max_completion_tokens INTEGER,
             cost REAL,
             checked_at TEXT NOT NULL,
             notes TEXT,
@@ -352,6 +353,11 @@ def init_db(con: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_zdr_probes_status ON zdr_probes(status);
         """
     )
+    # Column added after zdr_probes already existed in deployed databases;
+    # CREATE TABLE IF NOT EXISTS above won't retrofit it onto an old table.
+    existing_cols = {row[1] for row in con.execute("PRAGMA table_info(zdr_probes)").fetchall()}
+    if "max_completion_tokens" not in existing_cols:
+        con.execute("ALTER TABLE zdr_probes ADD COLUMN max_completion_tokens INTEGER")
     con.execute(
         "INSERT OR REPLACE INTO schema_info(key, value) VALUES(?, ?)",
         ("schema_version", str(SCHEMA_VERSION)),

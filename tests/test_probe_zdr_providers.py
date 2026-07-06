@@ -4,6 +4,7 @@ and concurrent scheduling logic. No network calls."""
 from __future__ import annotations
 
 import importlib.util
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -228,15 +229,15 @@ def test_run_sweep_shares_per_company_semaphore_across_different_tags(mod, monke
 
 def test_discover_all_runs_concurrently_and_flattens_results(mod, monkeypatch):
     def fake_discover(client, model_id):
-        return ([f"{model_id}-ep1", f"{model_id}-ep2"], None)
+        return ([(f"{model_id}-ep1", 2048), (f"{model_id}-ep2", 4096)], None)
 
     monkeypatch.setattr(mod, "discover_endpoints", fake_discover)
 
     jobs = mod.discover_all(MagicMock(), ["model-a", "model-b"], concurrency=4)
 
     assert set(jobs) == {
-        ("model-a", "model-a-ep1"), ("model-a", "model-a-ep2"),
-        ("model-b", "model-b-ep1"), ("model-b", "model-b-ep2"),
+        ("model-a", "model-a-ep1", 2048), ("model-a", "model-a-ep2", 4096),
+        ("model-b", "model-b-ep1", 2048), ("model-b", "model-b-ep2", 4096),
     }
 
 
@@ -244,10 +245,81 @@ def test_discover_all_skips_models_whose_discovery_fails(mod, monkeypatch):
     def fake_discover(client, model_id):
         if model_id == "bad-model":
             return ([], "boom")
-        return ([f"{model_id}-ep1"], None)
+        return ([(f"{model_id}-ep1", 2048)], None)
 
     monkeypatch.setattr(mod, "discover_endpoints", fake_discover)
 
     jobs = mod.discover_all(MagicMock(), ["model-a", "bad-model"], concurrency=4)
 
-    assert jobs == [("model-a", "model-a-ep1")]
+    assert jobs == [("model-a", "model-a-ep1", 2048)]
+
+
+def test_discover_endpoints_returns_tag_and_max_completion_tokens(mod, monkeypatch):
+    class FakeResponse:
+        def model_dump(self, by_alias=True):
+            return {"data": {"endpoints": [
+                {"tag": "deepinfra/fp8", "max_completion_tokens": 2048},
+                {"tag": "novita/fp8", "max_completion_tokens": None},
+            ]}}
+
+    class FakeEndpoints:
+        def list(self, author, slug):
+            return FakeResponse()
+
+    class FakeClient:
+        endpoints = FakeEndpoints()
+
+    endpoints, err = mod.discover_endpoints(FakeClient(), "some/model")
+
+    assert err is None
+    assert endpoints == [("deepinfra/fp8", 2048), ("novita/fp8", None)]
+
+
+# ---------------------------------------------------------------------------
+# record -- max_completion_tokens persistence
+# ---------------------------------------------------------------------------
+
+
+def _fresh_db():
+    from openrouter_testing import benchmark_db
+
+    con = benchmark_db.connect(":memory:")
+    benchmark_db.init_db(con)
+    con.execute(
+        "INSERT INTO model_catalog (model_id, publisher, captured_at, raw_json) VALUES (?, ?, ?, ?)",
+        ("some/model", "some", "2026-01-01T00:00:00Z", "{}"),
+    )
+    con.commit()
+    return con
+
+
+def test_record_stores_max_completion_tokens(mod):
+    con = _fresh_db()
+    lock = threading.Lock()
+    result = {"provider_name": "deepinfra", "status": "ok", "status_code": None, "cost": 0.0, "notes": None}
+
+    mod.record(con, lock, "some/model", "deepinfra/fp8", result, max_completion_tokens=2048)
+
+    row = con.execute(
+        "SELECT max_completion_tokens FROM zdr_probes WHERE model_id=? AND endpoint=?",
+        ("some/model", "deepinfra/fp8"),
+    ).fetchone()
+    assert row[0] == 2048
+
+
+def test_record_preserves_prior_cap_when_rechecked_without_fresh_discovery(mod):
+    """A --recheck-rate-limited run only re-probes, it doesn't re-discover --
+    it must not silently null out a cap learned on a prior pass."""
+    con = _fresh_db()
+    lock = threading.Lock()
+    result = {"provider_name": "deepinfra", "status": "ok", "status_code": None, "cost": 0.0, "notes": None}
+
+    mod.record(con, lock, "some/model", "deepinfra/fp8", result, max_completion_tokens=2048)
+    mod.record(con, lock, "some/model", "deepinfra/fp8", dict(result, status="rate_limited"), max_completion_tokens=None)
+
+    row = con.execute(
+        "SELECT max_completion_tokens, status FROM zdr_probes WHERE model_id=? AND endpoint=?",
+        ("some/model", "deepinfra/fp8"),
+    ).fetchone()
+    assert row[0] == 2048
+    assert row[1] == "rate_limited"
