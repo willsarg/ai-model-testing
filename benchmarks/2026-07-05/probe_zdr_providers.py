@@ -232,6 +232,12 @@ def main():
     parser.add_argument("--retry-delay", type=float, default=20.0, help="Seconds to defer a 429 before one retry (does not block a worker thread).")
     parser.add_argument("--recheck-rate-limited", action="store_true", help="Re-probe (model,endpoint) pairs previously recorded as rate_limited.")
     parser.add_argument("--soft-stop-usd", type=float, default=0.50)
+    parser.add_argument(
+        "--backfill-caps-only", action="store_true",
+        help="Only run (free) endpoint discovery and update max_completion_tokens for already-recorded "
+             "(model,endpoint) pairs. No probe calls, no cost -- for filling in the column on rows "
+             "recorded before it existed.",
+    )
     args = parser.parse_args()
 
     from openrouter_testing import benchmark_db
@@ -259,6 +265,21 @@ def main():
     print(f"Discovering endpoints for {len(models)} models (concurrency={args.discovery_concurrency})...", flush=True)
     all_jobs = discover_all(client, models, args.discovery_concurrency)
     endpoint_caps = {(m, e): cap for m, e, cap in all_jobs}
+
+    if args.backfill_caps_only:
+        updated = 0
+        for (model_id, endpoint), cap in endpoint_caps.items():
+            if (model_id, endpoint) in done and cap is not None:
+                con.execute(
+                    "UPDATE zdr_probes SET max_completion_tokens=? WHERE model_id=? AND endpoint=?",
+                    (cap, model_id, endpoint),
+                )
+                updated += 1
+        con.commit()
+        con.close()
+        print(f"Backfilled max_completion_tokens for {updated} already-recorded (model,endpoint) pairs. No probe calls made.")
+        return
+
     jobs = [(m, e) for m, e, _cap in all_jobs if (m, e) not in done]
     print(f"Prepared {len(jobs)} probe jobs (skipped {len(all_jobs) - len(jobs)} already recorded).", flush=True)
 
