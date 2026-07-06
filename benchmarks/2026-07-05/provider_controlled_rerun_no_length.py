@@ -10,6 +10,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, load_project_env
 from openrouter_testing.harness.runner import Runner, RunnerConfig
+from openrouter_testing.harness.reporting import read_jsonl, write_jsonl  # noqa: F401
 from openrouter_testing.openrouter_client import make_client
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -24,12 +25,6 @@ MAX_TOKENS = 1800
 SOFT_STOP_USD = 4.50
 
 
-def write_jsonl(path, rows):
-    with path.open("w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
-
-
 def write_tsv(path, rows):
     if not rows:
         return
@@ -39,16 +34,6 @@ def write_tsv(path, rows):
         writer.writeheader()
         for row in rows:
             writer.writerow(row)
-
-
-def read_jsonl(path):
-    rows = []
-    with path.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
-    return rows
 
 
 def length_contaminated_routes(path):

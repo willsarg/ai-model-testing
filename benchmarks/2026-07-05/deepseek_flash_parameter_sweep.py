@@ -17,6 +17,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.runner import Runner, RunnerConfig
+from openrouter_testing.harness.reporting import read_jsonl, write_jsonl  # noqa: F401
 from openrouter_testing.openrouter_client import (
     chat_text,
     fetch_generation,
@@ -363,23 +364,6 @@ def run_juice(client, base_url, endpoint, preset_name, params, task, max_tokens)
         "model_outputs": json.dumps(model_outputs, ensure_ascii=False),
         "observations": json.dumps(observations, ensure_ascii=False),
     }
-
-
-def write_jsonl(path, rows):
-    with path.open("w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
-
-
-def read_jsonl(path):
-    if not path.exists():
-        return []
-    rows = []
-    with path.open(encoding="utf-8", errors="replace") as f:
-        for line in f:
-            if line.strip():
-                rows.append(json.loads(line))
-    return rows
 
 
 def row_job_key(row):

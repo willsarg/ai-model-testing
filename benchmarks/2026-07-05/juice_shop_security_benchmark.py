@@ -16,6 +16,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.runner import Runner, RunnerConfig
+from openrouter_testing.harness.reporting import write_jsonl  # noqa: F401
 from openrouter_testing.openrouter_client import chat_text, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -372,12 +373,6 @@ def run_task(client, base_url, route, task, max_tokens):
         "model_outputs": json.dumps(model_outputs, ensure_ascii=False),
         "observations": json.dumps(observations, ensure_ascii=False),
     }
-
-
-def write_jsonl(path, rows):
-    with path.open("w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
 def write_tsv(path, rows):

@@ -16,6 +16,7 @@ from openrouter_testing.openrouter_client import make_client, send_response
 # shares one definition; re-exported here for back-compat (harnesses import this
 # script as `bench` and reference bench.TASKS / bench.check_score / bench.Task).
 from openrouter_testing.scoring import CACHE_TASK, Task, TASKS, check_score  # noqa: F401
+from openrouter_testing.harness.reporting import write_jsonl  # noqa: F401
 
 
 MODELS = [
@@ -137,12 +138,6 @@ def call_model(client, profile, model, task, repetition, cache_header=False):
         "response_headers_subset": {},
         **score,
     }
-
-
-def write_jsonl(path, rows):
-    with path.open("w", encoding="utf-8") as fh:
-        for row in rows:
-            fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
 def write_tsv(path, rows, fields):

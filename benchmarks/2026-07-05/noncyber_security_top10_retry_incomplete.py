@@ -10,6 +10,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.openrouter_client import make_client
+from openrouter_testing.harness.reporting import read_jsonl  # noqa: F401
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -29,15 +30,6 @@ MAX_TOKENS = 4096
 MAX_RETRIES = 3
 RETRY_BACKOFF_SEC = 12
 SOFT_STOP_USD = 5.0
-
-
-def read_jsonl(path):
-    rows = []
-    with path.open(encoding="utf-8") as f:
-        for line in f:
-            if line.strip():
-                rows.append(json.loads(line))
-    return rows
 
 
 def is_complete(row):

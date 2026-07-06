@@ -14,6 +14,7 @@ from pathlib import Path
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.openrouter_client import is_retry_worthy, make_client
 from openrouter_testing.harness.runner import Runner, RunnerConfig
+from openrouter_testing.harness.reporting import read_jsonl, write_jsonl  # noqa: F401
 
 # Endpoint-cap helpers now live in the package so every harness clamps the same
 # way; re-exported here for back-compat (callers/tests reach these as module
@@ -74,17 +75,6 @@ def parse_route(value):
     return tuple(parts)
 
 
-def read_jsonl(path):
-    if not path.exists():
-        return []
-    rows = []
-    with path.open(encoding="utf-8", errors="replace") as f:
-        for line in f:
-            if line.strip():
-                rows.append(json.loads(line))
-    return rows
-
-
 def append_jsonl(path, row):
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
@@ -108,12 +98,6 @@ def is_row_done(row):
     if status_error:
         return not is_retry_worthy(status_error)
     return bool(row.get("output_text")) and row.get("finish_reason") == "stop"
-
-
-def write_jsonl(path, rows):
-    with path.open("w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
 def write_tsv(path, rows):
