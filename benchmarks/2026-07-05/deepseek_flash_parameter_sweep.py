@@ -627,7 +627,12 @@ def parse_args():
     parser.add_argument("--max-endpoints", type=int, default=8)
     parser.add_argument("--max-presets", type=int, help="Limit presets per endpoint.")
     parser.add_argument("--soft-stop-usd", type=float, default=1.0)
-    parser.add_argument("--noncyber-max-tokens", type=int, default=1200)
+    # 1200 was observed truncating on json_schema/patch_generation (reasoning
+    # alone used 1200-1400 tokens). Billing is by tokens actually used, not
+    # this ceiling, so raising it is free for calls that don't need the room.
+    # juice-max-tokens stays at 700: zero length-truncations observed there --
+    # each turn is a short JSON action, not a full-length answer.
+    parser.add_argument("--noncyber-max-tokens", type=int, default=4096)
     parser.add_argument("--juice-max-tokens", type=int, default=700)
     parser.add_argument("--smoke", action="store_true", help="One task per lane and first 3 presets per endpoint.")
     parser.add_argument("--skip-juice", action="store_true")

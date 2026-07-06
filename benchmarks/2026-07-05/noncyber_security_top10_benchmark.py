@@ -50,7 +50,12 @@ TASK_IDS = [
 ]
 TASKS = [task for task in bench.TASKS if task.task_id in TASK_IDS]
 OUT_PREFIX = "noncyber-security-top10"
-MAX_TOKENS = 1800
+# 1800 wasn't enough for reasoning-heavy models: qwen/qwen3.5-27b and
+# qwen/qwen3.5-35b-a3b were observed spending 1900-3200 tokens on reasoning
+# alone, crowding out the visible answer and tripping finish_reason=length.
+# Billing is by tokens actually used, not this ceiling, so raising it is free
+# for calls that don't need the extra room.
+MAX_TOKENS = 6000
 SOFT_STOP_USD = 5.0
 
 

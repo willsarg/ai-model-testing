@@ -253,7 +253,12 @@ def main():
     rows = []
     total = 0.0
     soft_stop = 3.0
-    max_tokens = 700
+    # 700 was chronically too tight -- reasoning-capable models routinely burn
+    # 700-1800 tokens on reasoning alone before ever reaching a visible answer,
+    # so nearly every model here was hitting `finish_reason=length`. Billing
+    # is by tokens actually used, not this ceiling, so raising it is free for
+    # calls that don't need it.
+    max_tokens = 4096
     try:
         for model_group, model, endpoint in ROUTES:
             for task in TASKS:
