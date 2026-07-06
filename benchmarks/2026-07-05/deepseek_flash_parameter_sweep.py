@@ -413,13 +413,44 @@ def is_retry_worthy(status_error):
     return True
 
 
+def response_error_status(response_error):
+    if not response_error:
+        return None
+    if isinstance(response_error, dict):
+        code = response_error.get("code")
+        try:
+            return int(code)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def is_row_done(row):
     """True if a row needs no further work: it succeeded, or it failed with a
     non-retryable error (retrying those forever would waste money on a job
     that can never succeed). False for a retry-worthy failure, which a resumed
     run should re-attempt rather than skip."""
     error = row.get("status_error")
-    return not error or not is_retry_worthy(error)
+    if error:
+        return not is_retry_worthy(error)
+    response_status = response_error_status(row.get("response_error"))
+    if response_status == 429 or (response_status is not None and response_status >= 500):
+        return False
+    finish = row.get("finish_reason") or row.get("finish_reasons")
+    if finish and "length" in str(finish):
+        return False
+    if "output_text" in row and not row.get("output_text"):
+        return False
+    if int(row.get("model_call_errors") or 0) > 0:
+        return False
+    return True
+
+
+def row_retry_worthy(row):
+    if is_retry_worthy(row.get("status_error")):
+        return True
+    response_status = response_error_status(row.get("response_error"))
+    return response_status == 429 or (response_status is not None and response_status >= 500)
 
 
 def write_tsv(path, rows):
@@ -747,7 +778,7 @@ def main():
                     rows_list.append(row)
                     row_index = len(rows_list) - 1
                     rows_index[key] = row_index
-                if is_retry_worthy(row.get("status_error")):
+                if row_retry_worthy(row):
                     retry_candidates.append({"job": job, "lane": lane, "index": row_index})
                 if lane == "noncyber":
                     print(

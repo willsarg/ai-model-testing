@@ -323,6 +323,8 @@ def main():
                     f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
                     flush=True,
                 )
+    except KeyboardInterrupt:
+        print("Interrupted; finalizing streamed rows before exit.", flush=True)
     finally:
         if rows:
             # Rewrite from memory so a forced run or resumed run leaves one

@@ -92,6 +92,24 @@ def test_non_retryable_failure_is_done(mod):
     assert mod.is_row_done({"status_error": "HTTP 400"}) is True
 
 
+def test_length_row_is_not_done(mod):
+    assert mod.is_row_done({"status_error": None, "finish_reason": "length", "output_text": ""}) is False
+
+
+def test_empty_output_row_is_not_done(mod):
+    assert mod.is_row_done({"status_error": None, "finish_reason": "stop", "output_text": ""}) is False
+
+
+def test_model_call_error_row_is_not_done(mod):
+    assert mod.is_row_done({"status_error": None, "model_call_errors": 1}) is False
+
+
+def test_retryable_response_error_row_is_not_done(mod):
+    row = {"status_error": None, "response_error": {"code": 429, "message": "Provider returned error"}}
+    assert mod.is_row_done(row) is False
+    assert mod.row_retry_worthy(row) is True
+
+
 # ---------------------------------------------------------------------------
 # Cross-invocation resume: a SECOND, separate run against the same output
 # files should re-attempt only jobs that previously failed with a
