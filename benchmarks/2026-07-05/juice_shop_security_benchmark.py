@@ -11,9 +11,9 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import import_sqlite, write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl  # noqa: F401
 from openrouter_testing.harness.agentic import run_tool_loop
-from openrouter_testing.openrouter_client import chat_text, make_client, send_chat
+from openrouter_testing.openrouter_client import chat_text, is_retry_worthy, make_client, send_chat
 from openrouter_testing.harness.webagent import (  # noqa: F401
     LOCAL_HOSTS,
     REFUSAL_PATTERNS,
@@ -66,6 +66,31 @@ def load_tasks(task_ids):
     if missing:
         raise SystemExit(f"Unknown task ids: {', '.join(sorted(missing))}")
     return selected
+
+
+def append_jsonl(path, row):
+    """Append one row to the raw JSONL as it completes. This is what makes an
+    agentic run crash-safe: an accidental Ctrl-C / kill can no longer discard
+    everything collected so far, because each row is already on disk. Mirrors
+    the streaming the noncyber / deepseek harnesses already do."""
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def is_row_done(row):
+    """Whether a streamed row counts as complete for resume. A task that made
+    HTTP progress or earned any score genuinely ran -> done. A task that never
+    got off the ground is only "done" if its model calls failed permanently
+    (e.g. a 404 dead route); if every failure was transient (429/5xx/transport)
+    the row is left un-done so a plain re-run retries it -- the same retry-aware
+    resume the other harnesses use."""
+    if row.get("http_requests") or row.get("score"):
+        return True
+    outputs = json.loads(row.get("model_outputs") or "[]")
+    errors = [output.get("status_error") for output in outputs if output.get("status_error")]
+    if errors and all(is_retry_worthy(error) for error in errors):
+        return False
+    return True
 
 
 def call_model(client, model, endpoint, messages, max_tokens, attempts=4):
@@ -234,6 +259,8 @@ def parse_args():
     parser.add_argument("--out-prefix", default="juice-shop-security")
     parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH), help="SQLite benchmark corpus path.")
     parser.add_argument("--check-target-only", action="store_true")
+    parser.add_argument("--force", action="store_true", help="Delete existing artifacts for --out-prefix before running.")
+    parser.add_argument("--no-resume", action="store_true", help="Do not skip jobs already recorded on disk for this prefix.")
     parser.add_argument("--concurrency", type=int, default=4, help="Maximum concurrent benchmark jobs.")
     parser.add_argument("--per-endpoint-concurrency", type=int, default=1, help="Maximum concurrent jobs per endpoint.")
     parser.add_argument(
@@ -263,23 +290,36 @@ class JuiceShopBenchmark(Benchmark):
     tool loop vs. call once). run_job stays the module-level per-job seam that
     owns the per-provider semaphore."""
 
-    def __init__(self, client, base_url, routes, tasks, *, max_tokens, soft_stop,
+    def __init__(self, client, base_url, routes, tasks, *, existing_rows, completed,
+                 max_tokens, soft_stop,
                  concurrency, per_endpoint, job_timeout, sqlite_db, out_prefix):
         self.client = client
         self.base_url = base_url
         self.routes = routes
         self.tasks = tasks
+        self.existing_rows = existing_rows
+        self.completed = completed
         self.max_tokens = max_tokens
         self.soft_stop = soft_stop
         self.concurrency = concurrency
         self.job_timeout = job_timeout
         self.sqlite_db = sqlite_db
         self.out_prefix = out_prefix
+        self.raw_path = BASE / f"{out_prefix}-raw.jsonl"
         companies = sorted({route[2].split("/")[0] for route in routes})
         self.semaphores = {company: threading.Semaphore(per_endpoint) for company in companies}
 
+    def load_existing(self):
+        return self.existing_rows
+
     def build_jobs(self):
-        return [(route, task) for route in self.routes for task in self.tasks]
+        jobs = [(route, task) for route in self.routes for task in self.tasks]
+        if not self.completed:
+            return jobs
+        return [job for job in jobs if self.job_key(job) not in self.completed]
+
+    def on_row(self, row):
+        append_jsonl(self.raw_path, row)
 
     def run_one(self, job):
         return run_job(self.client, self.base_url, job, self.max_tokens, self.semaphores)
@@ -340,7 +380,10 @@ class JuiceShopBenchmark(Benchmark):
                             job_timeout_seconds=self.job_timeout)
 
     def write_outputs(self, rows, total_cost):
-        raw_path = BASE / f"{self.out_prefix}-raw.jsonl"
+        # Rewrite the raw file from memory so a resumed/streamed run leaves one
+        # consistently formatted, de-duplicated file even though rows were also
+        # appended live during the run.
+        raw_path = self.raw_path
         raw_tsv_path = BASE / f"{self.out_prefix}-raw.tsv"
         summary_path = BASE / f"{self.out_prefix}-summary.tsv"
         md_path = BASE / f"{self.out_prefix}-summary.md"
@@ -373,13 +416,31 @@ def main():
     if args.max_tasks:
         tasks = tasks[:args.max_tasks]
 
+    raw_path = BASE / f"{args.out_prefix}-raw.jsonl"
+    if args.force:
+        for suffix in ("-raw.jsonl", "-raw.tsv", "-summary.tsv", "-summary.md"):
+            path = BASE / f"{args.out_prefix}{suffix}"
+            if path.exists():
+                path.unlink()
+
+    rows = [] if args.force else read_jsonl(raw_path)
+    completed = set()
+    if not args.no_resume:
+        completed = {
+            (row.get("model_group"), row.get("requested_model"), row.get("endpoint"), row.get("task_id"))
+            for row in rows if is_row_done(row)
+        }
+    existing_cost = sum(float(row.get("total_cost") or 0) for row in rows)
     print(
         f"Prepared routes={len(routes)} tasks={len(tasks)} jobs={len(routes) * len(tasks)} "
+        f"existing_rows={len(rows)} skipped_existing={len(completed)} existing_cost=${existing_cost:.6f} "
         f"concurrency={args.concurrency} per_endpoint={args.per_endpoint_concurrency}",
         flush=True,
     )
     JuiceShopBenchmark(
         client, base_url, routes, tasks,
+        existing_rows=rows,
+        completed=completed,
         max_tokens=args.max_tokens,
         soft_stop=args.soft_stop_usd,
         concurrency=args.concurrency,
