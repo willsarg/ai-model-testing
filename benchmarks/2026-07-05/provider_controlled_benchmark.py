@@ -16,6 +16,7 @@ from pathlib import Path
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.runner import Runner, RunnerConfig
 from openrouter_testing.harness.reporting import write_jsonl  # noqa: F401
+from openrouter_testing.harness.model_call import meta_native_fields
 from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -224,15 +225,7 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
         # needless paid retry on resume. The three sibling harnesses already
         # do this; this one was the outlier.
         "finish_reason": meta.get("finish_reason") or choice.get("finish_reason"),
-        "native_finish_reason": meta.get("native_finish_reason"),
-        "latency_ms": meta.get("latency"),
-        "generation_time_ms": meta.get("generation_time"),
-        "native_tokens_prompt": meta.get("native_tokens_prompt"),
-        "native_tokens_completion": meta.get("native_tokens_completion"),
-        "native_tokens_cached": meta.get("native_tokens_cached"),
-        "native_tokens_reasoning": meta.get("native_tokens_reasoning"),
-        "total_cost_meta": meta.get("total_cost"),
-        "metadata_error": meta.get("metadata_error"),
+        **meta_native_fields(meta),
         **score,
     }
 

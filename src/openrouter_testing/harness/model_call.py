@@ -17,6 +17,28 @@ from __future__ import annotations
 from openrouter_testing.openrouter_client import chat_text
 
 
+def meta_native_fields(meta):
+    """The provider-side ``/generation`` metadata fields, in canonical order.
+
+    This exact 9-field block was byte-identical and contiguous in every
+    metadata-rich harness (the two single-shot ones via ``summarize_chat_call``
+    and provider_controlled's ``call_route``), so it lives here as one ordered
+    unit. Because it is contiguous in each caller's dict, splicing it in with
+    ``**meta_native_fields(meta)`` preserves that caller's column order exactly.
+    """
+    return {
+        "native_finish_reason": meta.get("native_finish_reason"),
+        "latency_ms": meta.get("latency"),
+        "generation_time_ms": meta.get("generation_time"),
+        "native_tokens_prompt": meta.get("native_tokens_prompt"),
+        "native_tokens_completion": meta.get("native_tokens_completion"),
+        "native_tokens_cached": meta.get("native_tokens_cached"),
+        "native_tokens_reasoning": meta.get("native_tokens_reasoning"),
+        "total_cost_meta": meta.get("total_cost"),
+        "metadata_error": meta.get("metadata_error"),
+    }
+
+
 def summarize_chat_call(data, elapsed, err, meta, route_matched, extra=None):
     """Build the standard per-call metrics dict.
 
@@ -56,15 +78,7 @@ def summarize_chat_call(data, elapsed, err, meta, route_matched, extra=None):
         "reasoning_tokens": completion_details.get("reasoning_tokens") or 0,
         "cost": usage.get("cost") or 0,
         "finish_reason": meta.get("finish_reason") or choice.get("finish_reason"),
-        "native_finish_reason": meta.get("native_finish_reason"),
-        "latency_ms": meta.get("latency"),
-        "generation_time_ms": generation_ms,
-        "native_tokens_prompt": meta.get("native_tokens_prompt"),
-        "native_tokens_completion": meta.get("native_tokens_completion"),
-        "native_tokens_cached": meta.get("native_tokens_cached"),
-        "native_tokens_reasoning": meta.get("native_tokens_reasoning"),
-        "total_cost_meta": meta.get("total_cost"),
-        "metadata_error": meta.get("metadata_error"),
+        **meta_native_fields(meta),
         "provider_name": meta.get("provider_name"),
         "route_matched": route_matched,
         "throughput_tps": tps,

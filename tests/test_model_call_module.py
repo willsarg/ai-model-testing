@@ -7,7 +7,44 @@ extra-fields insertion point preserves a harness's historical columns).
 
 from __future__ import annotations
 
-from openrouter_testing.harness.model_call import summarize_chat_call
+from openrouter_testing.harness.model_call import meta_native_fields, summarize_chat_call
+
+
+META_NATIVE_KEYS = [
+    "native_finish_reason", "latency_ms", "generation_time_ms",
+    "native_tokens_prompt", "native_tokens_completion", "native_tokens_cached",
+    "native_tokens_reasoning", "total_cost_meta", "metadata_error",
+]
+
+
+def test_meta_native_fields_shape_and_mapping():
+    meta = {"native_finish_reason": "stop", "latency": 300, "generation_time": 1500,
+            "native_tokens_prompt": 40, "native_tokens_completion": 90,
+            "native_tokens_cached": 3, "native_tokens_reasoning": 8,
+            "total_cost": 0.0019, "metadata_error": None}
+    fields = meta_native_fields(meta)
+    assert list(fields.keys()) == META_NATIVE_KEYS
+    # note the two renames: latency->latency_ms, generation_time->generation_time_ms,
+    # total_cost->total_cost_meta
+    assert fields["latency_ms"] == 300
+    assert fields["generation_time_ms"] == 1500
+    assert fields["total_cost_meta"] == 0.0019
+
+
+def test_meta_native_fields_all_absent_defaults_to_none():
+    fields = meta_native_fields({})
+    assert set(fields.keys()) == set(META_NATIVE_KEYS)
+    assert all(v is None for v in fields.values())
+
+
+def test_summarize_embeds_meta_native_block_contiguously():
+    # the 9 native fields must appear as one contiguous run between finish_reason
+    # and provider_name -- proving the helper spliced in without reordering.
+    row = summarize_chat_call(_data(), 4.0, None, _meta(), route_matched=True)
+    keys = list(row.keys())
+    start = keys.index("finish_reason")
+    assert keys[start + 1: start + 10] == META_NATIVE_KEYS
+    assert keys[start + 10] == "provider_name"
 
 
 def _data(finish="stop", content="hi", completion=100, reasoning=10, cached=5, cost=0.002):
