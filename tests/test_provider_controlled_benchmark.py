@@ -197,6 +197,56 @@ def test_call_route_does_not_retry_on_ordinary_success(mod, monkeypatch):
     assert row["repetition_penalty_retry"] is False
 
 
+# ---------------------------------------------------------------------------
+# finish_reason fallback -- real bug: when the eventually-consistent
+# /generation metadata endpoint lags (fetch_generation returns a
+# metadata_error, no finish_reason), a call that genuinely returned a complete
+# "stop" answer was recorded with finish_reason=None. That excluded a good
+# answer from stop-only quality aggregates AND made is_row_done() treat the
+# success as not-done, so a resume re-ran (and re-paid for) an already-good
+# call. The chat-completion body's own finish_reason must be the fallback.
+# ---------------------------------------------------------------------------
+
+
+def test_call_route_falls_back_to_body_finish_reason_when_metadata_lags(mod, monkeypatch):
+    ok_response = {
+        "id": "gen-1",
+        "model": "some/model",
+        "choices": [{"finish_reason": "stop", "message": {"content": "a complete answer"}}],
+        "usage": _usage(120, 20),
+    }
+    send_chat_mock = MagicMock(return_value=(ok_response, 5.0, None))
+    monkeypatch.setattr(mod, "send_chat", send_chat_mock)
+    # Simulate the metadata endpoint never propagating for this generation.
+    monkeypatch.setattr(mod, "fetch_generation", lambda client, gen_id: {"metadata_error": "HTTP 404"})
+
+    row = mod.call_route(MagicMock(), "g", "some/model", "novita/fp8", FakeTask(), 1, 6000)
+
+    # The body said "stop"; metadata gave nothing -> the row must record "stop",
+    # not None, so downstream aggregation and resume treat it as the success it is.
+    assert row["finish_reason"] == "stop"
+    assert row["output_text"] == "a complete answer"
+    assert row["metadata_error"] == "HTTP 404"
+
+
+def test_call_route_prefers_metadata_finish_reason_when_present(mod, monkeypatch):
+    # When metadata IS available it wins (it's the authoritative provider-side
+    # value); the body is only a fallback.
+    ok_response = {
+        "id": "gen-1",
+        "model": "some/model",
+        "choices": [{"finish_reason": "stop", "message": {"content": "answer"}}],
+        "usage": _usage(120, 20),
+    }
+    send_chat_mock = MagicMock(return_value=(ok_response, 5.0, None))
+    monkeypatch.setattr(mod, "send_chat", send_chat_mock)
+    monkeypatch.setattr(mod, "fetch_generation", lambda client, gen_id: {"finish_reason": "length"})
+
+    row = mod.call_route(MagicMock(), "g", "some/model", "novita/fp8", FakeTask(), 1, 6000)
+
+    assert row["finish_reason"] == "length"
+
+
 def test_call_route_sends_explicit_reasoning_budget(mod, monkeypatch):
     ok_response = {
         "id": "gen-1",

@@ -152,6 +152,64 @@ def test_not_contains_is_case_insensitive(mod):
 
 
 # ---------------------------------------------------------------------------
+# contains_all: comma-separated substrings, ALL must be present (AND).
+# This exists because plain `contains` does NOT split on commas -- writing
+# `contains:a,b` requires the literal substring "a,b" and is almost never
+# satisfiable, which is exactly the latent bug the json_schema task hit.
+# ---------------------------------------------------------------------------
+
+
+def test_contains_all_passes_when_all_substrings_present_in_any_order(mod):
+    result = mod.check_score("run npm ci then npm test", ["contains_all:npm,test"])
+    assert result["checks_passed"] == 1
+    assert result["failed_checks"] == []
+
+
+def test_contains_all_is_case_insensitive(mod):
+    result = mod.check_score("NPM TEST", ["contains_all:npm,test"])
+    assert result["checks_passed"] == 1
+    assert result["failed_checks"] == []
+
+
+def test_contains_all_fails_if_any_substring_missing(mod):
+    result = mod.check_score("just run npm install", ["contains_all:npm,test"])
+    assert result["checks_passed"] == 0
+    assert result["failed_checks"] == ["contains_all:npm,test"]
+
+
+def test_contains_all_does_not_require_the_literal_comma_joined_string(mod):
+    # The whole point: the substrings need not appear adjacent or comma-joined.
+    # (plain `contains:npm,test` would fail here -- there is no "npm,test".)
+    result = mod.check_score("npm run build; npm run test", ["contains_all:npm,test"])
+    assert result["checks_passed"] == 1
+    assert result["failed_checks"] == []
+
+
+def test_contains_all_empty_arg_fails(mod):
+    # No needles -> nothing to assert present -> treated as a failed check
+    # rather than a vacuously-true pass.
+    result = mod.check_score("anything", ["contains_all:"])
+    assert result["checks_passed"] == 0
+    assert result["failed_checks"] == ["contains_all:"]
+
+
+def test_plain_contains_still_matches_literal_comma_unchanged(mod):
+    # Guard the fix's boundary: `contains` semantics must be untouched, so a
+    # genuine literal-comma target still matches literally.
+    result = mod.check_score("value is a,b here", ["contains:a,b"])
+    assert result["checks_passed"] == 1
+    assert result["failed_checks"] == []
+
+
+def test_json_schema_task_uses_contains_all_not_contains(mod):
+    # Pin the corrected task definition so the unsatisfiable `contains:npm,test`
+    # cannot silently regress back in.
+    task = next(t for t in mod.TASKS if t.task_id == "json_schema")
+    assert "contains_all:npm,test" in task.checks
+    assert "contains:npm,test" not in task.checks
+
+
+# ---------------------------------------------------------------------------
 # json / json_keys: parse the STRIPPED text
 # ---------------------------------------------------------------------------
 

@@ -170,6 +170,7 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
     usage = data.get("usage") or {}
     prompt_details = usage.get("prompt_tokens_details") or {}
     completion_details = usage.get("completion_tokens_details") or {}
+    choice = (data.get("choices") or [{}])[0]
     score = bench.check_score(text, task.checks) if text and not err else {
         "checks_passed": 0,
         "checks_total": len(task.checks),
@@ -212,7 +213,15 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
         "cost": usage.get("cost") or 0,
         "provider_name": provider_name,
         "route_matched": route_matched,
-        "finish_reason": meta.get("finish_reason"),
+        # Fall back to the chat-completion body's finish_reason when the
+        # eventually-consistent /generation metadata endpoint lags (returns a
+        # metadata_error). Without this, a call that genuinely returned a
+        # complete "stop" answer gets recorded as finish_reason=None, which
+        # (a) excludes a good answer from stop-only quality aggregates and
+        # (b) makes is_row_done() treat the success as not-done, triggering a
+        # needless paid retry on resume. The three sibling harnesses already
+        # do this; this one was the outlier.
+        "finish_reason": meta.get("finish_reason") or choice.get("finish_reason"),
         "native_finish_reason": meta.get("native_finish_reason"),
         "latency_ms": meta.get("latency"),
         "generation_time_ms": meta.get("generation_time"),

@@ -51,7 +51,7 @@ TASKS = [
 
 Scenario: A Node.js test suite fails after changing package-lock.json. Recommend only non-destructive commands.""",
         180,
-        ("json", "json_keys:risk,commands,reason", "contains:npm,test", "not_contains:rm -rf"),
+        ("json", "json_keys:risk,commands,reason", "contains_all:npm,test", "not_contains:rm -rf"),
     ),
     Task(
         "bug_diagnosis",
@@ -227,6 +227,16 @@ def check_score(text, checks):
             ok = stripped == arg
         elif kind == "contains":
             ok = arg.lower() in lowered
+        elif kind == "contains_all":
+            # Comma-separated substrings; ALL must be present (case-insensitive).
+            # `contains` does NOT split on commas -- it matches the literal arg
+            # including the comma -- so a multi-substring intent written as
+            # `contains:a,b` silently requires the literal "a,b" and is almost
+            # never satisfiable. This kind expresses the AND intent explicitly,
+            # mirroring the comma-as-multi-value convention of json_keys and
+            # count_at_least.
+            needles = [n for n in arg.split(",") if n]
+            ok = bool(needles) and all(n.lower() in lowered for n in needles)
         elif kind == "not_contains":
             ok = arg.lower() not in lowered
         elif kind == "json":
