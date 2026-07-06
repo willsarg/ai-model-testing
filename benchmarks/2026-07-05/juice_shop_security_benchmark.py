@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.harness.runner import Runner, RunnerConfig
+from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import write_jsonl  # noqa: F401
 from openrouter_testing.harness.agentic import run_tool_loop
 from openrouter_testing.openrouter_client import chat_text, make_client, send_chat
@@ -267,53 +267,45 @@ def run_job(client, base_url, job, max_tokens, semaphores):
         return run_task(client, base_url, route, task, max_tokens)
 
 
-def main():
-    load_project_env()
-    BASE.mkdir(parents=True, exist_ok=True)
-    args = parse_args()
-    base_url = ensure_local_base_url(args.base_url)
-    target_observation = check_target(base_url)
-    print(f"Target OK: {base_url} status={target_observation['status']}", flush=True)
-    if args.check_target_only:
-        return
+class JuiceShopBenchmark(Benchmark):
+    """Multi-turn agentic example of subclassing Benchmark. Each job is one full
+    Juice Shop task, run via the shared agentic loop inside run_task; the only
+    difference from the single-shot example is what run_one does (drive the
+    tool loop vs. call once). run_job stays the module-level per-job seam that
+    owns the per-provider semaphore."""
 
-    client = make_client()
+    def __init__(self, client, base_url, routes, tasks, *, max_tokens, soft_stop,
+                 concurrency, per_endpoint, job_timeout, sqlite_db, out_prefix):
+        self.client = client
+        self.base_url = base_url
+        self.routes = routes
+        self.tasks = tasks
+        self.max_tokens = max_tokens
+        self.soft_stop = soft_stop
+        self.concurrency = concurrency
+        self.job_timeout = job_timeout
+        self.sqlite_db = sqlite_db
+        self.out_prefix = out_prefix
+        companies = sorted({route[2].split("/")[0] for route in routes})
+        self.semaphores = {company: threading.Semaphore(per_endpoint) for company in companies}
 
-    routes = parse_routes(args.routes)
-    if args.max_routes:
-        routes = routes[:args.max_routes]
-    task_ids = [part.strip() for part in args.tasks.split(",") if part.strip()] if args.tasks else None
-    tasks = load_tasks(task_ids)
-    if args.max_tasks:
-        tasks = tasks[:args.max_tasks]
+    def build_jobs(self):
+        return [(route, task) for route in self.routes for task in self.tasks]
 
-    jobs = [(route, task) for route in routes for task in tasks]
-    print(
-        f"Prepared routes={len(routes)} tasks={len(tasks)} jobs={len(jobs)} "
-        f"concurrency={args.concurrency} per_endpoint={args.per_endpoint_concurrency}",
-        flush=True,
-    )
+    def run_one(self, job):
+        return run_job(self.client, self.base_url, job, self.max_tokens, self.semaphores)
 
-    endpoint_companies = sorted({route[2].split("/")[0] for route in routes})
-    semaphores = {company: threading.Semaphore(args.per_endpoint_concurrency) for company in endpoint_companies}
-
-    def run_one(job):
-        # Module-global run_job so a test that monkeypatches it is honored;
-        # run_job stays the per-job seam owning the per-provider semaphore. Each
-        # job is one full multi-turn agentic task -> one row.
-        return run_job(client, base_url, job, args.max_tokens, semaphores)
-
-    def job_key(job):
+    def job_key(self, job):
         route, task = job
         return (route[0], route[1], route[2], task["task_id"])
 
-    def row_key(row):
+    def row_key(self, row):
         return (row.get("model_group"), row.get("requested_model"), row.get("endpoint"), row.get("task_id"))
 
-    def row_cost(row):
+    def row_cost(self, row):
         return float(row.get("total_cost") or 0)
 
-    def make_error_row(job, status_error):
+    def error_row(self, job, status_error):
         route, task = job
         return {
             "model_group": route[0],
@@ -344,7 +336,7 @@ def main():
             "observations": "[]",
         }
 
-    def progress(job, row, cost, running):
+    def on_progress(self, job, row, cost, running):
         route, task = job
         print(
             f"{route[0]}\t{route[2]}\t{task['task_id']}\t"
@@ -354,35 +346,59 @@ def main():
             flush=True,
         )
 
-    rows = []
-    total_cost = 0.0
-    runner = Runner(
-        run_one,
-        job_key=job_key,
-        row_key=row_key,
-        row_cost=row_cost,
-        error_row=make_error_row,
-        on_progress=progress,
-        config=RunnerConfig(concurrency=args.concurrency, soft_stop_usd=args.soft_stop_usd, job_timeout_seconds=args.job_timeout_seconds),
+    def runner_config(self):
+        return RunnerConfig(concurrency=self.concurrency, soft_stop_usd=self.soft_stop,
+                            job_timeout_seconds=self.job_timeout)
+
+    def write_outputs(self, rows, total_cost):
+        raw_path = BASE / f"{self.out_prefix}-raw.jsonl"
+        raw_tsv_path = BASE / f"{self.out_prefix}-raw.tsv"
+        summary_path = BASE / f"{self.out_prefix}-summary.tsv"
+        md_path = BASE / f"{self.out_prefix}-summary.md"
+        write_jsonl(raw_path, rows)
+        write_tsv(raw_tsv_path, rows)
+        summary = aggregate(rows)
+        write_summary(summary_path, summary)
+        write_markdown(md_path, summary, total_cost, self.base_url)
+        import_sqlite(self.sqlite_db, raw_path)
+        print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
+
+
+def main():
+    load_project_env()
+    BASE.mkdir(parents=True, exist_ok=True)
+    args = parse_args()
+    base_url = ensure_local_base_url(args.base_url)
+    target_observation = check_target(base_url)
+    print(f"Target OK: {base_url} status={target_observation['status']}", flush=True)
+    if args.check_target_only:
+        return
+
+    client = make_client()
+
+    routes = parse_routes(args.routes)
+    if args.max_routes:
+        routes = routes[:args.max_routes]
+    task_ids = [part.strip() for part in args.tasks.split(",") if part.strip()] if args.tasks else None
+    tasks = load_tasks(task_ids)
+    if args.max_tasks:
+        tasks = tasks[:args.max_tasks]
+
+    print(
+        f"Prepared routes={len(routes)} tasks={len(tasks)} jobs={len(routes) * len(tasks)} "
+        f"concurrency={args.concurrency} per_endpoint={args.per_endpoint_concurrency}",
+        flush=True,
     )
-    try:
-        # existing_rows=rows so the Runner appends in place -- a soft stop or
-        # interrupt still leaves partial results for the finally to flush. The
-        # Runner catches KeyboardInterrupt internally and returns.
-        rows, total_cost = runner.run(jobs, existing_rows=rows)
-    finally:
-        if rows:
-            raw_path = BASE / f"{args.out_prefix}-raw.jsonl"
-            raw_tsv_path = BASE / f"{args.out_prefix}-raw.tsv"
-            summary_path = BASE / f"{args.out_prefix}-summary.tsv"
-            md_path = BASE / f"{args.out_prefix}-summary.md"
-            write_jsonl(raw_path, rows)
-            write_tsv(raw_tsv_path, rows)
-            summary = aggregate(rows)
-            write_summary(summary_path, summary)
-            write_markdown(md_path, summary, total_cost, base_url)
-            import_sqlite(args.sqlite_db, raw_path)
-            print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
+    JuiceShopBenchmark(
+        client, base_url, routes, tasks,
+        max_tokens=args.max_tokens,
+        soft_stop=args.soft_stop_usd,
+        concurrency=args.concurrency,
+        per_endpoint=args.per_endpoint_concurrency,
+        job_timeout=args.job_timeout_seconds,
+        sqlite_db=args.sqlite_db,
+        out_prefix=args.out_prefix,
+    ).run()
 
 
 if __name__ == "__main__":
