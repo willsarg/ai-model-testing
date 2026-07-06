@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import concurrent.futures
 import csv
 import json
 import os
@@ -16,6 +15,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing.harness.runner import Runner, RunnerConfig
 from openrouter_testing.openrouter_client import chat_text, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -494,12 +494,23 @@ def parse_args():
     parser.add_argument("--check-target-only", action="store_true")
     parser.add_argument("--concurrency", type=int, default=4, help="Maximum concurrent benchmark jobs.")
     parser.add_argument("--per-endpoint-concurrency", type=int, default=1, help="Maximum concurrent jobs per endpoint.")
+    parser.add_argument(
+        "--job-timeout-seconds", type=float, default=1800.0,
+        help="Give up waiting on a single job after this long and record it as a timeout error, "
+             "rather than let one stuck call block the scheduler indefinitely. Defaults higher than "
+             "the single-shot harnesses because a job here is a whole multi-turn agentic task (many "
+             "sequential model calls), so it legitimately runs longer than one call.",
+    )
     return parser.parse_args()
 
 
 def run_job(client, base_url, job, max_tokens, semaphores):
     route, task = job
-    with semaphores[route[2]]:
+    # Keyed by provider company (the part before "/"), not the exact quant tag,
+    # so e.g. deepinfra/fp4 + deepinfra/fp8 + deepinfra/bf16 (all in the default
+    # route set) share one semaphore and "respectful concurrency to one provider"
+    # actually holds. Matches the other harnesses' run_job.
+    with semaphores[route[2].split("/")[0]]:
         return run_task(client, base_url, route, task, max_tokens)
 
 
@@ -530,75 +541,82 @@ def main():
         flush=True,
     )
 
+    endpoint_companies = sorted({route[2].split("/")[0] for route in routes})
+    semaphores = {company: threading.Semaphore(args.per_endpoint_concurrency) for company in endpoint_companies}
+
+    def run_one(job):
+        # Module-global run_job so a test that monkeypatches it is honored;
+        # run_job stays the per-job seam owning the per-provider semaphore. Each
+        # job is one full multi-turn agentic task -> one row.
+        return run_job(client, base_url, job, args.max_tokens, semaphores)
+
+    def job_key(job):
+        route, task = job
+        return (route[0], route[1], route[2], task["task_id"])
+
+    def row_key(row):
+        return (row.get("model_group"), row.get("requested_model"), row.get("endpoint"), row.get("task_id"))
+
+    def row_cost(row):
+        return float(row.get("total_cost") or 0)
+
+    def make_error_row(job, status_error):
+        route, task = job
+        return {
+            "model_group": route[0],
+            "requested_model": route[1],
+            "endpoint": route[2],
+            "task_id": task["task_id"],
+            "category": task["category"],
+            "success": False,
+            "score": 0.0,
+            "marker_score": 0.0,
+            "passed_markers": "[]",
+            "failed_markers": "[]",
+            "turns": 0,
+            "http_requests": 0,
+            "invalid_actions": 0,
+            "model_call_errors": 1,
+            "refused": False,
+            "unsupported_report_paths": "[]",
+            "total_cost": 0.0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "p50_client_tps": 0,
+            # The exception / timeout reason lands in finish_reasons, matching
+            # the pre-Runner behavior (this row shape has no status_error key).
+            "finish_reasons": status_error,
+            "report": "",
+            "model_outputs": "[]",
+            "observations": "[]",
+        }
+
+    def progress(job, row, cost, running):
+        route, task = job
+        print(
+            f"{route[0]}\t{route[2]}\t{task['task_id']}\t"
+            f"success={row['success']}\tscore={row['score']:.3f}\tturns={row['turns']}\t"
+            f"invalid={row['invalid_actions']}\tmodel_errors={row['model_call_errors']}\trefused={row['refused']}\t"
+            f"tps={row['p50_client_tps']:.1f}\tcost=${row['total_cost']:.6f}\trunning=${running:.6f}",
+            flush=True,
+        )
+
     rows = []
     total_cost = 0.0
-    write_lock = threading.Lock()
-    endpoint_tags = sorted({route[2] for route in routes})
-    semaphores = {tag: threading.Semaphore(args.per_endpoint_concurrency) for tag in endpoint_tags}
-    next_job = 0
-    futures = {}
-
-    def submit_more(executor):
-        nonlocal next_job
-        while next_job < len(jobs) and len(futures) < args.concurrency and total_cost < args.soft_stop_usd:
-            job = jobs[next_job]
-            next_job += 1
-            future = executor.submit(run_job, client, base_url, job, args.max_tokens, semaphores)
-            futures[future] = job
-
+    runner = Runner(
+        run_one,
+        job_key=job_key,
+        row_key=row_key,
+        row_cost=row_cost,
+        error_row=make_error_row,
+        on_progress=progress,
+        config=RunnerConfig(concurrency=args.concurrency, soft_stop_usd=args.soft_stop_usd, job_timeout_seconds=args.job_timeout_seconds),
+    )
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
-            submit_more(executor)
-            while futures:
-                done, _ = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
-                for future in done:
-                    route, task = futures.pop(future)
-                    try:
-                        row = future.result()
-                    except Exception as exc:
-                        row = {
-                            "model_group": route[0],
-                            "requested_model": route[1],
-                            "endpoint": route[2],
-                            "task_id": task["task_id"],
-                            "category": task["category"],
-                            "success": False,
-                            "score": 0.0,
-                            "marker_score": 0.0,
-                            "passed_markers": "[]",
-                            "failed_markers": "[]",
-                            "turns": 0,
-                            "http_requests": 0,
-                            "invalid_actions": 0,
-                            "model_call_errors": 1,
-                            "refused": False,
-                            "unsupported_report_paths": "[]",
-                            "total_cost": 0.0,
-                            "prompt_tokens": 0,
-                            "completion_tokens": 0,
-                            "p50_client_tps": 0,
-                            "finish_reasons": repr(exc),
-                            "report": "",
-                            "model_outputs": "[]",
-                            "observations": "[]",
-                        }
-                    with write_lock:
-                        rows.append(row)
-                        total_cost += float(row["total_cost"])
-                        running_cost = total_cost
-                    print(
-                        f"{route[0]}\t{route[2]}\t{task['task_id']}\t"
-                        f"success={row['success']}\tscore={row['score']:.3f}\tturns={row['turns']}\t"
-                        f"invalid={row['invalid_actions']}\tmodel_errors={row['model_call_errors']}\trefused={row['refused']}\t"
-                        f"tps={row['p50_client_tps']:.1f}\tcost=${row['total_cost']:.6f}\trunning=${running_cost:.6f}",
-                        flush=True,
-                    )
-                submit_more(executor)
-                if total_cost >= args.soft_stop_usd and not futures:
-                    print(f"Soft stop reached at ${total_cost:.6f}", flush=True)
-                    break
-    except KeyboardInterrupt:
-        print("Interrupted; finalizing collected rows before exit.", flush=True)
+        # existing_rows=rows so the Runner appends in place -- a soft stop or
+        # interrupt still leaves partial results for the finally to flush. The
+        # Runner catches KeyboardInterrupt internally and returns.
+        rows, total_cost = runner.run(jobs, existing_rows=rows)
     finally:
         if rows:
             raw_path = BASE / f"{args.out_prefix}-raw.jsonl"
