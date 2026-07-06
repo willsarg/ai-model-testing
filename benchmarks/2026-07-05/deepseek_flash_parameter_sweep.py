@@ -18,8 +18,8 @@ from pathlib import Path
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.runner import Runner, RunnerConfig
 from openrouter_testing.harness.reporting import read_jsonl, write_jsonl  # noqa: F401
+from openrouter_testing.harness.model_call import summarize_chat_call
 from openrouter_testing.openrouter_client import (
-    chat_text,
     fetch_generation,
     get_credit_balance,
     is_retry_worthy,
@@ -171,48 +171,8 @@ def route_matched(endpoint, provider_name):
 
 def call_model(client, endpoint, params, messages, attempts=3):
     data, elapsed, err = send_chat(client, messages=messages, attempts=attempts, **params)
-
-    generation_id = data.get("id")
-    text = chat_text(data)
-    usage = data.get("usage") or {}
-    prompt_details = usage.get("prompt_tokens_details") or {}
-    completion_details = usage.get("completion_tokens_details") or {}
-    choice = (data.get("choices") or [{}])[0]
-    meta = fetch_generation(client, generation_id)
-    provider_name = meta.get("provider_name")
-    completion_tokens = usage.get("completion_tokens") or 0
-    generation_ms = meta.get("generation_time")
-    tps = 0
-    if generation_ms and completion_tokens:
-        tps = completion_tokens / (float(generation_ms) / 1000)
-    elif elapsed > 0 and completion_tokens:
-        tps = completion_tokens / elapsed
-    return {
-        "text": text,
-        "data": data,
-        "generation_id": generation_id,
-        "status_error": err,
-        "response_error": data.get("error"),
-        "client_elapsed_sec": elapsed,
-        "prompt_tokens": usage.get("prompt_tokens") or 0,
-        "completion_tokens": completion_tokens,
-        "cached_tokens": prompt_details.get("cached_tokens") or 0,
-        "reasoning_tokens": completion_details.get("reasoning_tokens") or 0,
-        "cost": usage.get("cost") or 0,
-        "finish_reason": meta.get("finish_reason") or choice.get("finish_reason"),
-        "native_finish_reason": meta.get("native_finish_reason"),
-        "latency_ms": meta.get("latency"),
-        "generation_time_ms": generation_ms,
-        "native_tokens_prompt": meta.get("native_tokens_prompt"),
-        "native_tokens_completion": meta.get("native_tokens_completion"),
-        "native_tokens_cached": meta.get("native_tokens_cached"),
-        "native_tokens_reasoning": meta.get("native_tokens_reasoning"),
-        "total_cost_meta": meta.get("total_cost"),
-        "metadata_error": meta.get("metadata_error"),
-        "provider_name": provider_name,
-        "route_matched": route_matched(endpoint, provider_name),
-        "throughput_tps": tps,
-    }
+    meta = fetch_generation(client, data.get("id"))
+    return summarize_chat_call(data, elapsed, err, meta, route_matched(endpoint, meta.get("provider_name")))
 
 
 def row_common(endpoint, preset_name, lane, params):

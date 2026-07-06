@@ -17,7 +17,8 @@ from pathlib import Path
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.runner import Runner, RunnerConfig
 from openrouter_testing.harness.reporting import write_jsonl  # noqa: F401
-from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
+from openrouter_testing.harness.model_call import summarize_chat_call
+from openrouter_testing.openrouter_client import fetch_generation, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -103,49 +104,12 @@ def request_params(route, effort, max_tokens, response_format=None):
 def call_model(client, route, effort, messages, max_tokens, response_format=None, attempts=4):
     params = request_params(route, effort, max_tokens, response_format=response_format)
     data, elapsed, err = send_chat(client, messages=messages, attempts=attempts, **params)
-    generation_id = data.get("id")
-    text = chat_text(data)
-    usage = data.get("usage") or {}
-    prompt_details = usage.get("prompt_tokens_details") or {}
-    completion_details = usage.get("completion_tokens_details") or {}
-    choice = (data.get("choices") or [{}])[0]
-    meta = fetch_generation(client, generation_id)
-    provider_name = meta.get("provider_name")
-    completion_tokens = usage.get("completion_tokens") or 0
-    generation_ms = meta.get("generation_time")
-    tps = 0
-    if generation_ms and completion_tokens:
-        tps = completion_tokens / (float(generation_ms) / 1000)
-    elif elapsed > 0 and completion_tokens:
-        tps = completion_tokens / elapsed
-    return {
-        "text": text,
-        "data": data,
-        "request_params": params,
-        "provider_preferences": provider_preferences(route.endpoint),
-        "generation_id": generation_id,
-        "status_error": err,
-        "response_error": data.get("error"),
-        "client_elapsed_sec": elapsed,
-        "prompt_tokens": usage.get("prompt_tokens") or 0,
-        "completion_tokens": completion_tokens,
-        "cached_tokens": prompt_details.get("cached_tokens") or 0,
-        "reasoning_tokens": completion_details.get("reasoning_tokens") or 0,
-        "cost": usage.get("cost") or 0,
-        "finish_reason": meta.get("finish_reason") or choice.get("finish_reason"),
-        "native_finish_reason": meta.get("native_finish_reason"),
-        "latency_ms": meta.get("latency"),
-        "generation_time_ms": generation_ms,
-        "native_tokens_prompt": meta.get("native_tokens_prompt"),
-        "native_tokens_completion": meta.get("native_tokens_completion"),
-        "native_tokens_cached": meta.get("native_tokens_cached"),
-        "native_tokens_reasoning": meta.get("native_tokens_reasoning"),
-        "total_cost_meta": meta.get("total_cost"),
-        "metadata_error": meta.get("metadata_error"),
-        "provider_name": provider_name,
-        "route_matched": route_matched(route.endpoint, provider_name),
-        "throughput_tps": tps,
-    }
+    meta = fetch_generation(client, data.get("id"))
+    return summarize_chat_call(
+        data, elapsed, err, meta,
+        route_matched(route.endpoint, meta.get("provider_name")),
+        extra={"request_params": params, "provider_preferences": provider_preferences(route.endpoint)},
+    )
 
 
 def run_noncyber_task(client, route, effort, task, max_tokens):

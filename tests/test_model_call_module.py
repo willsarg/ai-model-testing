@@ -1,0 +1,104 @@
+"""Unit tests for the shared per-call metrics assembler (harness/model_call.py).
+
+Pins the exact field set, the finish_reason fallback, the throughput derivation,
+and the key ORDER (harnesses build their TSV columns from row key order, and the
+extra-fields insertion point preserves a harness's historical columns).
+"""
+
+from __future__ import annotations
+
+from openrouter_testing.harness.model_call import summarize_chat_call
+
+
+def _data(finish="stop", content="hi", completion=100, reasoning=10, cached=5, cost=0.002):
+    return {
+        "id": "gen-1",
+        "model": "some/model",
+        "error": None,
+        "choices": [{"finish_reason": finish, "message": {"content": content}}],
+        "usage": {
+            "prompt_tokens": 40,
+            "completion_tokens": completion,
+            "cost": cost,
+            "prompt_tokens_details": {"cached_tokens": cached},
+            "completion_tokens_details": {"reasoning_tokens": reasoning},
+        },
+    }
+
+
+def _meta(**over):
+    base = {
+        "provider_name": "DeepInfra",
+        "finish_reason": "stop",
+        "native_finish_reason": "stop",
+        "latency": 320,
+        "generation_time": 2000,
+        "native_tokens_prompt": 42,
+        "native_tokens_completion": 101,
+        "native_tokens_cached": 5,
+        "native_tokens_reasoning": 10,
+        "total_cost": 0.0021,
+        "metadata_error": None,
+    }
+    base.update(over)
+    return base
+
+
+DEEPSEEK_SHAPED_KEYS = [
+    "text", "data", "generation_id", "status_error", "response_error",
+    "client_elapsed_sec", "prompt_tokens", "completion_tokens", "cached_tokens",
+    "reasoning_tokens", "cost", "finish_reason", "native_finish_reason",
+    "latency_ms", "generation_time_ms", "native_tokens_prompt",
+    "native_tokens_completion", "native_tokens_cached", "native_tokens_reasoning",
+    "total_cost_meta", "metadata_error", "provider_name", "route_matched",
+    "throughput_tps",
+]
+
+
+def test_full_field_set_and_order_without_extra():
+    row = summarize_chat_call(_data(), 4.0, None, _meta(), route_matched=True)
+    assert list(row.keys()) == DEEPSEEK_SHAPED_KEYS
+    assert row["text"] == "hi"
+    assert row["prompt_tokens"] == 40
+    assert row["completion_tokens"] == 100
+    assert row["cached_tokens"] == 5
+    assert row["reasoning_tokens"] == 10
+    assert row["cost"] == 0.002
+    assert row["native_tokens_completion"] == 101
+    assert row["total_cost_meta"] == 0.0021
+    assert row["provider_name"] == "DeepInfra"
+    assert row["route_matched"] is True
+
+
+def test_extra_fields_land_right_after_data():
+    row = summarize_chat_call(
+        _data(), 4.0, None, _meta(), route_matched=False,
+        extra={"request_params": {"x": 1}, "provider_preferences": {"order": ["e"]}},
+    )
+    keys = list(row.keys())
+    assert keys[:4] == ["text", "data", "request_params", "provider_preferences"]
+    # and the tail order is preserved
+    assert keys[-3:] == ["provider_name", "route_matched", "throughput_tps"]
+
+
+def test_finish_reason_prefers_meta_then_falls_back_to_body():
+    # metadata present -> authoritative
+    row = summarize_chat_call(_data(finish="stop"), 4.0, None, _meta(finish_reason="length"), True)
+    assert row["finish_reason"] == "length"
+    # metadata lagged (no finish_reason) -> body's finish_reason
+    lagged = _meta(finish_reason=None, metadata_error="HTTP 404")
+    row2 = summarize_chat_call(_data(finish="stop"), 4.0, None, lagged, True)
+    assert row2["finish_reason"] == "stop"
+    assert row2["metadata_error"] == "HTTP 404"
+
+
+def test_throughput_prefers_generation_time_then_client_elapsed():
+    # generation_time present: 100 tok / (2000ms/1000) = 50 tok/s
+    row = summarize_chat_call(_data(completion=100), 4.0, None, _meta(generation_time=2000), True)
+    assert abs(row["throughput_tps"] - 50.0) < 1e-9
+    # no generation_time: fall back to client elapsed 100/4 = 25 tok/s
+    row2 = summarize_chat_call(_data(completion=100), 4.0, None, _meta(generation_time=None), True)
+    assert abs(row2["throughput_tps"] - 25.0) < 1e-9
+    # no tokens: zero, no ZeroDivision
+    row3 = summarize_chat_call(_data(completion=0), 0.0, None, _meta(generation_time=None), True)
+    assert row3["throughput_tps"] == 0
