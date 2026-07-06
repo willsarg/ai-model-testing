@@ -86,6 +86,27 @@ def test_soft_stop_still_flushes_partial(monkeypatch):
     assert len(rows) == len(bench.written[0]) >= 3
 
 
+def test_after_run_hook_runs_before_write_outputs():
+    # after_run may mutate rows in place (e.g. a retry pass); write_outputs must
+    # see the mutation, and after_run runs before the flush.
+    order = []
+
+    class WithAfter(ToyBenchmark):
+        def after_run(self, rows):
+            order.append("after_run")
+            rows.append({"id": "extra", "cost": 0.01, "stamped": True})
+
+        def write_outputs(self, rows, total_cost):
+            order.append("write_outputs")
+            super().write_outputs(rows, total_cost)
+
+    bench = WithAfter(["a"])
+    rows = bench.run()
+    assert order == ["after_run", "write_outputs"]
+    assert {r["id"] for r in rows} == {"a", "extra"}
+    assert any(r["id"] == "extra" for r in bench.written[0])
+
+
 def test_load_existing_rows_are_resumed_in_place():
     # an existing row for "a" with an old cost is replaced, not duplicated.
     class Resuming(ToyBenchmark):

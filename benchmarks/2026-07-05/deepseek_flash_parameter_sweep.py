@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.harness.runner import Runner, RunnerConfig
+from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import read_jsonl, write_jsonl  # noqa: F401
 from openrouter_testing.harness.model_call import summarize_chat_call
 from openrouter_testing.harness.agentic import run_tool_loop
@@ -524,6 +524,166 @@ def parse_args():
     return parser.parse_args()
 
 
+class DeepseekSweepBenchmark(Benchmark):
+    """The most involved subclass: two lanes, resume, per-row streaming, AND a
+    two-phase auto-retry. The retry uses the after_run hook (transient failures
+    collected during on_progress, re-attempted before the outputs flush); on_row
+    streams each row to its lane file so an interrupted run is still on disk; and
+    write_outputs does the rewrite-from-memory before the force reimport so a
+    retried row replaces (not duplicates) its original. Its own retry/resume test
+    (test_deepseek_sweep_retry) gates all of this. run_job stays the module-level
+    per-job seam owning the per-company semaphore."""
+
+    def __init__(self, client, base_url, endpoints, jobs, noncyber_rows, juice_rows,
+                 noncyber_path, juice_path, out_prefix, *, juice_max_tokens, soft_stop,
+                 concurrency, per_endpoint, job_timeout, no_auto_retry, sqlite_db):
+        self.client = client
+        self.base_url = base_url
+        self.jobs = jobs
+        self.noncyber_path = noncyber_path
+        self.juice_path = juice_path
+        self.out_prefix = out_prefix
+        self.juice_max_tokens = juice_max_tokens
+        self.soft_stop = soft_stop
+        self.concurrency = concurrency
+        self.job_timeout = job_timeout
+        self.no_auto_retry = no_auto_retry
+        self.sqlite_db = sqlite_db
+        # One combined rows list across both lanes: the keys begin with the
+        # benchmark_lane, so noncyber and juice never collide and the Runner's
+        # in-place resume replacement works across the union.
+        self.rows = noncyber_rows + juice_rows
+        self.line_counts = {noncyber_path: len(noncyber_rows), juice_path: len(juice_rows)}
+        self.write_lock = threading.Lock()
+        self.retry_candidates = []  # jobs whose row came back with a retry-worthy error
+        # Per provider company (part before "/") -- different quant tags on one
+        # provider share a semaphore; behavior-preserving for the default set.
+        companies = sorted({endpoint.tag.split("/")[0] for endpoint in endpoints})
+        self.semaphores = {company: threading.Semaphore(per_endpoint) for company in companies}
+
+    def load_existing(self):
+        return self.rows
+
+    def build_jobs(self):
+        return self.jobs
+
+    def run_one(self, job):
+        return run_job(self.client, self.base_url, job, self.juice_max_tokens, self.semaphores)
+
+    def job_key(self, job):
+        return job_key(job)
+
+    def row_key(self, row):
+        return row_job_key(row)
+
+    def row_cost(self, row):
+        return row_cost(row)
+
+    def error_row(self, job, status_error):
+        lane, endpoint, preset_name, params, task = job
+        task_id = task.task_id if lane == "noncyber" else task["task_id"]
+        return {
+            "benchmark_lane": "deepseek-flash-param-noncyber" if lane == "noncyber" else "deepseek-flash-param-juice",
+            "model_group": MODEL_GROUP,
+            "requested_model": MODEL,
+            "endpoint": endpoint.tag,
+            "provider_catalog_name": endpoint.provider_name,
+            "quantization": endpoint.quantization,
+            "parameter_preset": preset_name,
+            "task_id": task_id,
+            "score": 0,
+            "status_error": status_error,
+            "request_params": params,
+            "provider_preferences": provider_preferences(endpoint),
+        }
+
+    def on_row(self, row):
+        # Per-row streaming to JSONL + SQLite as each call completes -- the sweep's
+        # soft-stop safety net. Dispatch to the right lane file by benchmark_lane.
+        target_path = self.noncyber_path if row.get("benchmark_lane") == "deepseek-flash-param-noncyber" else self.juice_path
+        append_stream_row(self.sqlite_db, target_path, self.line_counts, self.write_lock, row)
+
+    def on_progress(self, job, row, cost, running):
+        lane, endpoint, preset_name, _params, _task = job
+        # Collect retry candidates here (completion order, single-threaded) so the
+        # two-phase auto-retry in after_run can re-attempt them.
+        if row_retry_worthy(row):
+            self.retry_candidates.append(job)
+        if lane == "noncyber":
+            print(
+                f"noncyber\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
+                f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+                f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${running:.6f}\t"
+                f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                flush=True,
+            )
+        else:
+            print(
+                f"juice\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
+                f"score={float(row.get('score') or 0):.2f}\tsuccess={row.get('success')}\t"
+                f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${running:.6f}\t"
+                f"errors={row.get('model_call_errors')}",
+                flush=True,
+            )
+
+    def after_run(self, rows):
+        # Two-phase auto-retry: re-attempt the retry-worthy failures collected
+        # during the run, replacing (not duplicating) their rows.
+        if not self.retry_candidates or self.no_auto_retry:
+            return
+        running_cost = sum(row_cost(row) for row in rows)
+        combined_index = {row_job_key(row): idx for idx, row in enumerate(rows)}
+        print(
+            f"\nRetry pass: {len(self.retry_candidates)} job(s) with retry-worthy errors "
+            f"(HTTP 429/5xx or transport errors) from the initial run.",
+            flush=True,
+        )
+        for job in self.retry_candidates:
+            if running_cost >= self.soft_stop:
+                print("Retry pass: soft stop reached; stopping retries.", flush=True)
+                break
+            time.sleep(3)  # brief pause to let provider-side rate limits reset
+            lane, endpoint, preset_name, _params, _task = job
+            row = run_job(self.client, self.base_url, job, self.juice_max_tokens, self.semaphores)
+            cost = row_cost(row)
+            running_cost += cost
+            self.on_row(row)
+            rows[combined_index[job_key(job)]] = row
+            print(
+                f"retry\t{lane}\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
+                f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+                f"cost=${cost:.6f}\trunning=${running_cost:.6f}\t"
+                f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                flush=True,
+            )
+
+    def runner_config(self):
+        return RunnerConfig(concurrency=self.concurrency, soft_stop_usd=self.soft_stop,
+                            job_timeout_seconds=self.job_timeout)
+
+    def write_outputs(self, rows, total_cost):
+        # Split the combined list back into its two lane files, rewriting from the
+        # final in-memory rows so a retried row replaces its original error line
+        # before the force reimport in import_sqlite.
+        noncyber_rows = [row for row in rows if row.get("benchmark_lane") == "deepseek-flash-param-noncyber"]
+        juice_rows = [row for row in rows if row.get("benchmark_lane") == "deepseek-flash-param-juice"]
+        paths = []
+        if noncyber_rows:
+            write_jsonl(self.noncyber_path, noncyber_rows)
+            write_tsv(BASE / f"{self.out_prefix}-noncyber-raw.tsv", noncyber_rows)
+            paths.append(self.noncyber_path)
+        if juice_rows:
+            write_jsonl(self.juice_path, juice_rows)
+            write_tsv(BASE / f"{self.out_prefix}-juice-raw.tsv", juice_rows)
+            paths.append(self.juice_path)
+        summary = summarize(noncyber_rows + juice_rows)
+        write_summary(BASE / f"{self.out_prefix}-summary.tsv", summary)
+        write_markdown(BASE / f"{self.out_prefix}-summary.md", summary, total_cost)
+        import_sqlite(self.sqlite_db, paths)
+        print(f"Wrote DeepSeek Flash sweep artifacts with prefix {self.out_prefix}")
+        print(f"Total measured cost: ${total_cost:.6f}")
+
+
 def main():
     load_project_env()
     BASE.mkdir(parents=True, exist_ok=True)
@@ -593,150 +753,17 @@ def main():
         flush=True,
     )
 
-    line_counts = {
-        noncyber_path: len(noncyber_rows),
-        juice_path: len(juice_rows),
-    }
-    write_lock = threading.Lock()
-    # Keyed by provider company (the part before "/"), not the exact quant tag,
-    # so two routes on the same company (e.g. deepinfra/fp4 + deepinfra/bf16 via
-    # repeated --endpoint) share one semaphore and "respectful concurrency to one
-    # provider" actually holds. Matches noncyber_security_top10's run_job. For the
-    # default endpoint set every tag is already a distinct company, so this is
-    # behavior-preserving there and only tightens the CLI-override case. The
-    # semaphore stays in run_job (the per-job seam); the shared Runner is
-    # ignorant of it -- it just schedules run_one concurrently.
-    companies = sorted({endpoint.tag.split("/")[0] for endpoint in endpoints})
-    semaphores = {company: threading.Semaphore(args.per_endpoint_concurrency) for company in companies}
-
-    # One combined rows list across both lanes: the job/row keys begin with the
-    # benchmark_lane, so noncyber and juice keys never collide, and the Runner's
-    # in-place resume replacement works across the union. The two lanes are split
-    # back out for their separate output files after the run.
-    rows = noncyber_rows + juice_rows
-    retry_candidates = []  # jobs whose row came back with a retry-worthy error
-
-    def stream_row(row):
-        # Per-row streaming to JSONL + SQLite as each call completes -- the
-        # deepseek sweep's soft-stop safety net (rather than a try/finally): even
-        # an interrupted run leaves every finished row on disk. Dispatch to the
-        # right lane file by the row's benchmark_lane.
-        target_path = noncyber_path if row.get("benchmark_lane") == "deepseek-flash-param-noncyber" else juice_path
-        append_stream_row(args.sqlite_db, target_path, line_counts, write_lock, row)
-
-    def run_one(job):
-        # Module-global run_job so a test that monkeypatches mod.run_job is
-        # honored; run_job stays the single per-job seam owning the semaphore.
-        return run_job(client, base_url, job, args.juice_max_tokens, semaphores)
-
-    def make_error_row(job, status_error):
-        lane, endpoint, preset_name, params, task = job
-        task_id = task.task_id if lane == "noncyber" else task["task_id"]
-        return {
-            "benchmark_lane": "deepseek-flash-param-noncyber" if lane == "noncyber" else "deepseek-flash-param-juice",
-            "model_group": MODEL_GROUP,
-            "requested_model": MODEL,
-            "endpoint": endpoint.tag,
-            "provider_catalog_name": endpoint.provider_name,
-            "quantization": endpoint.quantization,
-            "parameter_preset": preset_name,
-            "task_id": task_id,
-            "score": 0,
-            "status_error": status_error,
-            "request_params": params,
-            "provider_preferences": provider_preferences(endpoint),
-        }
-
-    def progress(job, row, cost, running):
-        lane, endpoint, preset_name, _params, _task = job
-        # Collect retry candidates here (in completion order, single-threaded in
-        # the scheduler) so the two-phase auto-retry below can re-attempt them.
-        if row_retry_worthy(row):
-            retry_candidates.append(job)
-        if lane == "noncyber":
-            print(
-                f"noncyber\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
-                f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
-                f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${running:.6f}\t"
-                f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                flush=True,
-            )
-        else:
-            print(
-                f"juice\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
-                f"score={float(row.get('score') or 0):.2f}\tsuccess={row.get('success')}\t"
-                f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${running:.6f}\t"
-                f"errors={row.get('model_call_errors')}",
-                flush=True,
-            )
-
-    runner = Runner(
-        run_one,
-        job_key=job_key,
-        row_key=row_job_key,
-        row_cost=row_cost,
-        error_row=make_error_row,
-        on_row=stream_row,
-        on_progress=progress,
-        config=RunnerConfig(
-            concurrency=args.concurrency,
-            soft_stop_usd=args.soft_stop_usd,
-            job_timeout_seconds=args.job_timeout_seconds,
-        ),
-    )
-    rows, running_cost = runner.run(jobs, existing_rows=rows)
-
-    if retry_candidates and not args.no_auto_retry:
-        # Look up each retried job's slot in the final combined rows so the
-        # corrected row replaces (not duplicates) its original error row. Every
-        # job that ran produced a row whose key equals job_key(job).
-        combined_index = {row_job_key(row): idx for idx, row in enumerate(rows)}
-        print(
-            f"\nRetry pass: {len(retry_candidates)} job(s) with retry-worthy errors "
-            f"(HTTP 429/5xx or transport errors) from the initial run.",
-            flush=True,
-        )
-        for job in retry_candidates:
-            if running_cost >= args.soft_stop_usd:
-                print("Retry pass: soft stop reached; stopping retries.", flush=True)
-                break
-            time.sleep(3)  # brief pause to let provider-side rate limits reset
-            lane, endpoint, preset_name, _params, _task = job
-            row = run_job(client, base_url, job, args.juice_max_tokens, semaphores)
-            cost = row_cost(row)
-            running_cost += cost
-            stream_row(row)
-            rows[combined_index[job_key(job)]] = row
-            print(
-                f"retry\t{lane}\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
-                f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
-                f"cost=${cost:.6f}\trunning=${running_cost:.6f}\t"
-                f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                flush=True,
-            )
-
-    # Split the combined list back into its two lane files.
-    noncyber_rows = [row for row in rows if row.get("benchmark_lane") == "deepseek-flash-param-noncyber"]
-    juice_rows = [row for row in rows if row.get("benchmark_lane") == "deepseek-flash-param-juice"]
-
-    paths = []
-    if noncyber_rows:
-        # Rewrite the raw file from the final in-memory rows so a retried job's
-        # corrected row replaces (not duplicates) its original error line before
-        # the force reimport below.
-        write_jsonl(noncyber_path, noncyber_rows)
-        write_tsv(BASE / f"{out_prefix}-noncyber-raw.tsv", noncyber_rows)
-        paths.append(noncyber_path)
-    if juice_rows:
-        write_jsonl(juice_path, juice_rows)
-        write_tsv(BASE / f"{out_prefix}-juice-raw.tsv", juice_rows)
-        paths.append(juice_path)
-    summary = summarize(noncyber_rows + juice_rows)
-    write_summary(BASE / f"{out_prefix}-summary.tsv", summary)
-    write_markdown(BASE / f"{out_prefix}-summary.md", summary, running_cost)
-    import_sqlite(args.sqlite_db, paths)
-    print(f"Wrote DeepSeek Flash sweep artifacts with prefix {out_prefix}")
-    print(f"Total measured cost: ${running_cost:.6f}")
+    DeepseekSweepBenchmark(
+        client, base_url, endpoints, jobs, noncyber_rows, juice_rows,
+        noncyber_path, juice_path, out_prefix,
+        juice_max_tokens=args.juice_max_tokens,
+        soft_stop=args.soft_stop_usd,
+        concurrency=args.concurrency,
+        per_endpoint=args.per_endpoint_concurrency,
+        job_timeout=args.job_timeout_seconds,
+        no_auto_retry=args.no_auto_retry,
+        sqlite_db=args.sqlite_db,
+    ).run()
 
 
 if __name__ == "__main__":

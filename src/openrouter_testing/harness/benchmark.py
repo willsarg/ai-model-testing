@@ -100,6 +100,12 @@ class Benchmark(ABC):
         """Called to stamp every row (success and error) before it is stored --
         e.g. a benchmark_lane tag. Default: no-op."""
 
+    def after_run(self, rows):
+        """Called after the Runner finishes but before ``write_outputs`` flushes
+        (both inside the same guard, so an interrupt still flushes). Override to
+        do extra work on the collected rows first -- e.g. a second-pass retry of
+        transient failures, mutating ``rows`` in place. Default: no-op."""
+
     # --- orchestration --------------------------------------------------------
 
     def run(self):
@@ -117,6 +123,7 @@ class Benchmark(ABC):
         )
         try:
             rows, _total = runner.run(self.build_jobs(), existing_rows=rows)
+            self.after_run(rows)
         finally:
             if rows:
                 # Recompute the total from the flushed rows so it is correct
