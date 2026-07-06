@@ -14,7 +14,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.harness.runner import Runner, RunnerConfig
+from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import write_jsonl  # noqa: F401
 from openrouter_testing.harness.model_call import meta_native_fields
 from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
@@ -328,6 +328,77 @@ def import_sqlite(db_path, raw_path):
     print(f"SQLite import: {result['results']} results from {Path(raw_path).name} -> {db_path}")
 
 
+class ProviderControlledBenchmark(Benchmark):
+    """Single-shot benchmark: one provider-pinned call_route per (route, task),
+    scored inline. The reference SingleShot example of subclassing Benchmark --
+    build_jobs + run_one + the identity/error/output overrides, no resume or
+    streaming."""
+
+    # 700 was chronically too tight -- reasoning-capable models routinely burn
+    # 700-1800 tokens on reasoning alone before a visible answer, so nearly every
+    # model here hit finish_reason=length. Billing is by tokens actually used,
+    # not this ceiling, so raising it is free for calls that don't need it.
+    MAX_TOKENS = 4096
+    SOFT_STOP_USD = 3.0
+
+    def __init__(self, client, *, sqlite_db, concurrency, job_timeout):
+        self.client = client
+        self.sqlite_db = sqlite_db
+        self.concurrency = concurrency
+        self.job_timeout = job_timeout
+
+    def build_jobs(self):
+        return [(model_group, model, endpoint, task)
+                for model_group, model, endpoint in ROUTES for task in TASKS]
+
+    def run_one(self, job):
+        model_group, model, endpoint, task = job
+        return call_route(self.client, model_group, model, endpoint, task, 1, self.MAX_TOKENS)
+
+    def job_key(self, job):
+        model_group, model, endpoint, task = job
+        return (model_group, model, endpoint, task.task_id)
+
+    def row_key(self, row):
+        return row_key(row)
+
+    def row_cost(self, row):
+        return row_cost(row)
+
+    def error_row(self, job, status_error):
+        model_group, model, endpoint, task = job
+        return {
+            "model_group": model_group,
+            "requested_model": model,
+            "endpoint": endpoint,
+            "task_id": task.task_id,
+            "score": 0,
+            "status_error": status_error,
+        }
+
+    def on_progress(self, job, row, cost, running):
+        model_group, model, endpoint, task = job
+        print(
+            f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
+            f"match={row.get('route_matched')}\tscore={float(row.get('score') or 0):.2f}\t"
+            f"finish={row.get('finish_reason')}\tlat={row.get('latency_ms')}\tcost=${cost:.6f}\t"
+            f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+            flush=True,
+        )
+
+    def runner_config(self):
+        return RunnerConfig(concurrency=self.concurrency, soft_stop_usd=self.SOFT_STOP_USD,
+                            job_timeout_seconds=self.job_timeout)
+
+    def write_outputs(self, rows, total_cost):
+        raw_path = BASE / "provider-controlled-raw.jsonl"
+        write_jsonl(raw_path, rows)
+        write_tsv(BASE / "provider-controlled-raw.tsv", rows)
+        write_summary_tsv(BASE / "provider-controlled-summary.tsv", aggregate(rows))
+        import_sqlite(self.sqlite_db, raw_path)
+        print(f"\nTotal controlled benchmark measured cost: ${total_cost:.6f}")
+
+
 def main():
     load_project_env()
     BASE.mkdir(parents=True, exist_ok=True)
@@ -340,70 +411,12 @@ def main():
              "rather than let one stuck call block the run indefinitely.",
     )
     args = parser.parse_args()
-    client = make_client()
-    soft_stop = 3.0
-    # 700 was chronically too tight -- reasoning-capable models routinely burn
-    # 700-1800 tokens on reasoning alone before ever reaching a visible answer,
-    # so nearly every model here was hitting `finish_reason=length`. Billing
-    # is by tokens actually used, not this ceiling, so raising it is free for
-    # calls that don't need it.
-    max_tokens = 4096
-
-    jobs = [(model_group, model, endpoint, task) for model_group, model, endpoint in ROUTES for task in TASKS]
-
-    def run_one(job):
-        model_group, model, endpoint, task = job
-        return call_route(client, model_group, model, endpoint, task, 1, max_tokens)
-
-    def job_key(job):
-        model_group, model, endpoint, task = job
-        return (model_group, model, endpoint, task.task_id)
-
-    def make_error_row(job, status_error):
-        model_group, model, endpoint, task = job
-        return {
-            "model_group": model_group,
-            "requested_model": model,
-            "endpoint": endpoint,
-            "task_id": task.task_id,
-            "score": 0,
-            "status_error": status_error,
-        }
-
-    def progress(job, row, cost, running):
-        model_group, model, endpoint, task = job
-        print(
-            f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
-            f"match={row.get('route_matched')}\tscore={float(row.get('score') or 0):.2f}\t"
-            f"finish={row.get('finish_reason')}\tlat={row.get('latency_ms')}\tcost=${cost:.6f}\t"
-            f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-            flush=True,
-        )
-
-    rows = []
-    runner = Runner(
-        run_one,
-        job_key=job_key,
-        row_key=row_key,
-        row_cost=row_cost,
-        error_row=make_error_row,
-        on_progress=progress,
-        config=RunnerConfig(concurrency=args.concurrency, soft_stop_usd=soft_stop, job_timeout_seconds=args.job_timeout_seconds),
-    )
-    total = 0.0
-    try:
-        # existing_rows=rows so the Runner appends in place -- a soft stop or
-        # interrupt still leaves partial results for the finally to flush.
-        rows, total = runner.run(jobs, existing_rows=rows)
-    finally:
-        if rows:
-            raw_path = BASE / "provider-controlled-raw.jsonl"
-            write_jsonl(raw_path, rows)
-            write_tsv(BASE / "provider-controlled-raw.tsv", rows)
-            summary = aggregate(rows)
-            write_summary_tsv(BASE / "provider-controlled-summary.tsv", summary)
-            import_sqlite(args.sqlite_db, raw_path)
-            print(f"\nTotal controlled benchmark measured cost: ${total:.6f}")
+    ProviderControlledBenchmark(
+        make_client(),
+        sqlite_db=args.sqlite_db,
+        concurrency=args.concurrency,
+        job_timeout=args.job_timeout_seconds,
+    ).run()
 
 
 if __name__ == "__main__":
