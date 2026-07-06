@@ -13,7 +13,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.openrouter_client import is_retry_worthy, make_client
-from openrouter_testing.harness.runner import Runner, RunnerConfig
+from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import read_jsonl, write_jsonl  # noqa: F401
 
 # Endpoint-cap helpers now live in the package so every harness clamps the same
@@ -260,6 +260,103 @@ def import_sqlite(db_path, raw_path):
     print(f"SQLite import: {result['results']} results from {Path(raw_path).name} -> {db_path}")
 
 
+class NoncyberBenchmark(Benchmark):
+    """Concurrent single-shot matrix with resume + row streaming -- the example
+    of a Benchmark subclass that uses the load_existing / on_row / stamp_row
+    hooks. run_job stays the module-level per-job seam owning the per-company
+    semaphore and token clamping."""
+
+    def __init__(self, client, routes, tasks, route_caps, *, existing_rows, completed,
+                 out_prefix, benchmark_lane, title, max_tokens, soft_stop,
+                 concurrency, per_endpoint, job_timeout, sqlite_db):
+        self.client = client
+        self.routes = routes
+        self.tasks = tasks
+        self.route_caps = route_caps
+        self.existing_rows = existing_rows
+        self.completed = completed
+        self.out_prefix = out_prefix
+        self.benchmark_lane = benchmark_lane
+        self.title = title
+        self.max_tokens = max_tokens
+        self.soft_stop = soft_stop
+        self.concurrency = concurrency
+        self.job_timeout = job_timeout
+        self.sqlite_db = sqlite_db
+        self.raw_path = BASE / f"{out_prefix}-raw.jsonl"
+        self.raw_tsv_path = BASE / f"{out_prefix}-raw.tsv"
+        self.summary_path = BASE / f"{out_prefix}-summary.tsv"
+        self.md_path = BASE / f"{out_prefix}-summary.md"
+        # Per provider company (part before "/"), so different quant tags on one
+        # provider share a semaphore -- respectful concurrency actually holds.
+        companies = sorted({endpoint.split("/")[0] for _, _, endpoint in routes})
+        self.semaphores = {company: threading.Semaphore(per_endpoint) for company in companies}
+
+    def load_existing(self):
+        return self.existing_rows
+
+    def build_jobs(self):
+        return build_interleaved_jobs(self.routes, self.tasks, self.completed)
+
+    def run_one(self, job):
+        return run_job(self.client, job, self.max_tokens, self.semaphores, self.route_caps)
+
+    def job_key(self, job):
+        model_group, model, endpoint, task = job
+        return (model_group, model, endpoint, task.task_id)
+
+    def row_key(self, row):
+        return row_key(row)
+
+    def row_cost(self, row):
+        return row_cost(row)
+
+    def error_row(self, job, status_error):
+        model_group, model, endpoint, task = job
+        return {
+            "model_group": model_group,
+            "requested_model": model,
+            "endpoint": endpoint,
+            "task_id": task.task_id,
+            "score": 0,
+            "status_error": status_error,
+        }
+
+    def on_row(self, row):
+        append_jsonl(self.raw_path, row)
+
+    def stamp_row(self, row, job):
+        row["benchmark_lane"] = self.benchmark_lane
+        row["run_out_prefix"] = self.out_prefix
+
+    def on_progress(self, job, row, cost, running):
+        model_group, model, endpoint, task = job
+        print(
+            f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
+            f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+            f"cost=${cost:.6f}\trunning=${running:.6f}\t"
+            f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+            flush=True,
+        )
+
+    def runner_config(self):
+        return RunnerConfig(concurrency=self.concurrency, soft_stop_usd=self.soft_stop,
+                            job_timeout_seconds=self.job_timeout)
+
+    def write_outputs(self, rows, total_cost):
+        # Rewrite from memory so a forced or resumed run leaves one consistently
+        # formatted file even though rows stream during the run.
+        write_jsonl(self.raw_path, rows)
+        write_tsv(self.raw_tsv_path, rows)
+        summary = aggregate(rows)
+        write_summary_tsv(self.summary_path, summary)
+        write_markdown(self.md_path, summary, total_cost, task_count=len(self.tasks),
+                       max_tokens=self.max_tokens, title=self.title)
+        import_sqlite(self.sqlite_db, self.raw_path)
+        print(f"Wrote {self.raw_path.name}, {self.raw_tsv_path.name}, {self.summary_path.name}, {self.md_path.name}")
+        print(f"Total measured cost: ${total_cost:.6f}")
+
+
 def main():
     load_project_env()
     BASE.mkdir(parents=True, exist_ok=True)
@@ -325,7 +422,6 @@ def main():
     if not args.no_resume:
         completed = {row_key(row) for row in rows if is_row_done(row)}
     total = sum(row_cost(row) for row in rows)
-    jobs = build_interleaved_jobs(routes, tasks, completed)
     print(
         f"Prepared routes={len(routes)} tasks={len(tasks)} existing_rows={len(rows)} "
         f"skipped_existing={len(completed)} existing_cost=${total:.6f} "
@@ -333,91 +429,20 @@ def main():
         flush=True,
     )
 
-    # Keyed by provider company (the part before "/"), not the exact
-    # quantization tag: deepinfra/fp4 and deepinfra/bf16 must share one
-    # semaphore, or "respectful concurrency to one provider" doesn't actually
-    # hold when different routes happen to use different quant tags on it. The
-    # semaphore stays here (owned by run_job) -- the shared Runner is ignorant
-    # of it; it just schedules run_one concurrently.
-    companies = sorted({endpoint.split("/")[0] for _, _, endpoint in routes})
-    semaphores = {company: threading.Semaphore(args.per_endpoint_concurrency) for company in companies}
-
-    def run_one(job):
-        # References the module-global run_job so a test that monkeypatches
-        # mod.run_job is honored; run_job stays the single per-job seam that
-        # owns the per-provider semaphore and token clamping.
-        return run_job(client, job, args.max_tokens, semaphores, route_caps)
-
-    def job_key(job):
-        model_group, model, endpoint, task = job
-        return (model_group, model, endpoint, task.task_id)
-
-    def make_error_row(job, status_error):
-        model_group, model, endpoint, task = job
-        return {
-            "model_group": model_group,
-            "requested_model": model,
-            "endpoint": endpoint,
-            "task_id": task.task_id,
-            "score": 0,
-            "status_error": status_error,
-        }
-
-    def stamp(row, job):
-        row["benchmark_lane"] = benchmark_lane
-        row["run_out_prefix"] = args.out_prefix
-
-    def progress(job, row, cost, running):
-        model_group, model, endpoint, task = job
-        print(
-            f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
-            f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
-            f"cost=${cost:.6f}\trunning=${running:.6f}\t"
-            f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-            flush=True,
-        )
-
-    runner = Runner(
-        run_one,
-        job_key=job_key,
-        row_key=row_key,
-        row_cost=row_cost,
-        error_row=make_error_row,
-        on_row=lambda row: append_jsonl(raw_path, row),
-        on_progress=progress,
-        stamp_row=stamp,
-        config=RunnerConfig(
-            concurrency=args.concurrency,
-            soft_stop_usd=args.soft_stop_usd,
-            job_timeout_seconds=args.job_timeout_seconds,
-        ),
-    )
-    try:
-        rows, total = runner.run(jobs, existing_rows=rows)
-    finally:
-        # In a finally so a soft-stop, KeyboardInterrupt (the Runner catches it
-        # and returns), or any unexpected error still flushes the rows streamed
-        # so far -- the Runner mutates `rows` in place, so this sees partial
-        # progress. total is recomputed from rows to stay correct regardless.
-        if rows:
-            total = sum(row_cost(row) for row in rows)
-            # Rewrite from memory so a forced run or resumed run leaves one
-            # consistently formatted file even though rows stream during calls.
-            write_jsonl(raw_path, rows)
-            write_tsv(raw_tsv_path, rows)
-            summary = aggregate(rows)
-            write_summary_tsv(summary_path, summary)
-            write_markdown(
-                md_path,
-                summary,
-                total,
-                task_count=len(tasks),
-                max_tokens=args.max_tokens,
-                title=args.title,
-            )
-            import_sqlite(args.sqlite_db, raw_path)
-            print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
-            print(f"Total measured cost: ${total:.6f}")
+    NoncyberBenchmark(
+        client, routes, tasks, route_caps,
+        existing_rows=rows,
+        completed=completed,
+        out_prefix=args.out_prefix,
+        benchmark_lane=benchmark_lane,
+        title=args.title,
+        max_tokens=args.max_tokens,
+        soft_stop=args.soft_stop_usd,
+        concurrency=args.concurrency,
+        per_endpoint=args.per_endpoint_concurrency,
+        job_timeout=args.job_timeout_seconds,
+        sqlite_db=args.sqlite_db,
+    ).run()
 
 
 if __name__ == "__main__":
