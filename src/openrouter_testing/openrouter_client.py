@@ -30,12 +30,18 @@ RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 _UNSUPPORTED_CHAT_PARAMS = {"include_reasoning"}
 
 
-def make_client(api_key: str | None = None) -> OpenRouter:
-    """Construct an SDK client from an explicit key or ``OPENROUTER_API_KEY``."""
+def make_client(api_key: str | None = None, timeout_ms: int = 120_000) -> OpenRouter:
+    """Construct an SDK client from an explicit key or ``OPENROUTER_API_KEY``.
+
+    ``timeout_ms`` bounds every HTTP call the client makes. Without it a wedged
+    provider connection blocks the calling thread forever instead of surfacing
+    as a (retryable) row error -- observed live with z-ai/glm-5.2 via
+    wafer/fp4, which hung indefinitely at 0% CPU under concurrent load.
+    """
     key = api_key or os.environ.get("OPENROUTER_API_KEY")
     if not key:
         raise SystemExit("OPENROUTER_API_KEY is missing. Add it to .env or export it.")
-    return OpenRouter(api_key=key)
+    return OpenRouter(api_key=key, timeout_ms=timeout_ms)
 
 
 def _status_code(exc: Exception) -> int | None:
