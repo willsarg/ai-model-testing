@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import concurrent.futures
 import csv
 import importlib.util
 import json
@@ -17,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing.harness.runner import Runner, RunnerConfig
 from openrouter_testing.openrouter_client import (
     chat_text,
     fetch_generation,
@@ -593,7 +593,10 @@ def job_key(job):
 
 def run_job(client, base_url, job, juice_max_tokens, semaphores):
     lane, endpoint, preset_name, params, task = job
-    semaphore = semaphores[endpoint.tag]
+    # Keyed by provider company (the part before "/"), matching
+    # noncyber_security_top10's run_job -- see the semaphore construction in
+    # main() for why company-level (not per-quant-tag) is the correct grain.
+    semaphore = semaphores[endpoint.tag.split("/")[0]]
     with semaphore:
         if lane == "noncyber":
             return run_noncyber(client, endpoint, preset_name, params, task)
@@ -621,6 +624,12 @@ def parse_args():
     parser.add_argument("--skip-noncyber", action="store_true")
     parser.add_argument("--concurrency", type=int, default=4, help="Maximum concurrent benchmark jobs.")
     parser.add_argument("--per-endpoint-concurrency", type=int, default=1, help="Maximum concurrent jobs per endpoint.")
+    parser.add_argument(
+        "--job-timeout-seconds", type=float, default=600.0,
+        help="Give up waiting on a single job after this long and record it as a timeout error, "
+             "rather than let one stuck job block the scheduler indefinitely. The retry pass "
+             "(sequential) is not covered by this timeout.",
+    )
     parser.add_argument("--force", action="store_true", help="Delete existing artifacts for this prefix before running.")
     parser.add_argument("--no-resume", action="store_true", help="Do not skip jobs already present in raw artifacts.")
     parser.add_argument(
@@ -688,10 +697,6 @@ def main():
 
     noncyber_rows = read_jsonl(noncyber_path)
     juice_rows = read_jsonl(juice_path)
-    # Index existing rows by job_key so a job that failed on a previous run and
-    # gets retried on this one replaces its old row instead of duplicating it.
-    noncyber_index = {row_job_key(row): i for i, row in enumerate(noncyber_rows)}
-    juice_index = {row_job_key(row): i for i, row in enumerate(juice_rows)}
     completed = set()
     if not args.no_resume:
         completed = {row_job_key(row) for row in noncyber_rows + juice_rows if is_row_done(row)}
@@ -709,104 +714,115 @@ def main():
         juice_path: len(juice_rows),
     }
     write_lock = threading.Lock()
-    semaphores = {endpoint.tag: threading.Semaphore(args.per_endpoint_concurrency) for endpoint in endpoints}
-    running_cost = total_cost
-    next_job = 0
-    futures = {}
-    retry_candidates = []  # [{"job": job, "lane": lane, "index": idx_in_rows_list}]
+    # Keyed by provider company (the part before "/"), not the exact quant tag,
+    # so two routes on the same company (e.g. deepinfra/fp4 + deepinfra/bf16 via
+    # repeated --endpoint) share one semaphore and "respectful concurrency to one
+    # provider" actually holds. Matches noncyber_security_top10's run_job. For the
+    # default endpoint set every tag is already a distinct company, so this is
+    # behavior-preserving there and only tightens the CLI-override case. The
+    # semaphore stays in run_job (the per-job seam); the shared Runner is
+    # ignorant of it -- it just schedules run_one concurrently.
+    companies = sorted({endpoint.tag.split("/")[0] for endpoint in endpoints})
+    semaphores = {company: threading.Semaphore(args.per_endpoint_concurrency) for company in companies}
 
-    def submit_more(executor):
-        nonlocal next_job
-        while next_job < len(jobs) and len(futures) < args.concurrency and running_cost < args.soft_stop_usd:
-            job = jobs[next_job]
-            next_job += 1
-            future = executor.submit(run_job, client, base_url, job, args.juice_max_tokens, semaphores)
-            futures[future] = job
+    # One combined rows list across both lanes: the job/row keys begin with the
+    # benchmark_lane, so noncyber and juice keys never collide, and the Runner's
+    # in-place resume replacement works across the union. The two lanes are split
+    # back out for their separate output files after the run.
+    rows = noncyber_rows + juice_rows
+    retry_candidates = []  # jobs whose row came back with a retry-worthy error
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
-        submit_more(executor)
-        while futures:
-            done, _ = concurrent.futures.wait(
-                futures,
-                return_when=concurrent.futures.FIRST_COMPLETED,
+    def stream_row(row):
+        # Per-row streaming to JSONL + SQLite as each call completes -- the
+        # deepseek sweep's soft-stop safety net (rather than a try/finally): even
+        # an interrupted run leaves every finished row on disk. Dispatch to the
+        # right lane file by the row's benchmark_lane.
+        target_path = noncyber_path if row.get("benchmark_lane") == "deepseek-flash-param-noncyber" else juice_path
+        append_stream_row(args.sqlite_db, target_path, line_counts, write_lock, row)
+
+    def run_one(job):
+        # Module-global run_job so a test that monkeypatches mod.run_job is
+        # honored; run_job stays the single per-job seam owning the semaphore.
+        return run_job(client, base_url, job, args.juice_max_tokens, semaphores)
+
+    def make_error_row(job, status_error):
+        lane, endpoint, preset_name, params, task = job
+        task_id = task.task_id if lane == "noncyber" else task["task_id"]
+        return {
+            "benchmark_lane": "deepseek-flash-param-noncyber" if lane == "noncyber" else "deepseek-flash-param-juice",
+            "model_group": MODEL_GROUP,
+            "requested_model": MODEL,
+            "endpoint": endpoint.tag,
+            "provider_catalog_name": endpoint.provider_name,
+            "quantization": endpoint.quantization,
+            "parameter_preset": preset_name,
+            "task_id": task_id,
+            "score": 0,
+            "status_error": status_error,
+            "request_params": params,
+            "provider_preferences": provider_preferences(endpoint),
+        }
+
+    def progress(job, row, cost, running):
+        lane, endpoint, preset_name, _params, _task = job
+        # Collect retry candidates here (in completion order, single-threaded in
+        # the scheduler) so the two-phase auto-retry below can re-attempt them.
+        if row_retry_worthy(row):
+            retry_candidates.append(job)
+        if lane == "noncyber":
+            print(
+                f"noncyber\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
+                f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+                f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${running:.6f}\t"
+                f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                flush=True,
             )
-            for future in done:
-                job = futures.pop(future)
-                lane, endpoint, preset_name, _params, task = job
-                try:
-                    row = future.result()
-                except Exception as exc:
-                    task_id = task.task_id if lane == "noncyber" else task["task_id"]
-                    row = {
-                        "benchmark_lane": "deepseek-flash-param-noncyber" if lane == "noncyber" else "deepseek-flash-param-juice",
-                        "model_group": MODEL_GROUP,
-                        "requested_model": MODEL,
-                        "endpoint": endpoint.tag,
-                        "provider_catalog_name": endpoint.provider_name,
-                        "quantization": endpoint.quantization,
-                        "parameter_preset": preset_name,
-                        "task_id": task_id,
-                        "score": 0,
-                        "status_error": repr(exc),
-                        "request_params": _params,
-                        "provider_preferences": provider_preferences(endpoint),
-                    }
-                cost = row_cost(row)
-                running_cost += cost
-                target_path = noncyber_path if lane == "noncyber" else juice_path
-                append_stream_row(args.sqlite_db, target_path, line_counts, write_lock, row)
-                rows_list = noncyber_rows if lane == "noncyber" else juice_rows
-                rows_index = noncyber_index if lane == "noncyber" else juice_index
-                key = job_key(job)
-                if key in rows_index:
-                    row_index = rows_index[key]
-                    rows_list[row_index] = row
-                else:
-                    rows_list.append(row)
-                    row_index = len(rows_list) - 1
-                    rows_index[key] = row_index
-                if row_retry_worthy(row):
-                    retry_candidates.append({"job": job, "lane": lane, "index": row_index})
-                if lane == "noncyber":
-                    print(
-                        f"noncyber\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
-                        f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
-                        f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${running_cost:.6f}\t"
-                        f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                        flush=True,
-                    )
-                else:
-                    print(
-                        f"juice\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
-                        f"score={float(row.get('score') or 0):.2f}\tsuccess={row.get('success')}\t"
-                        f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${running_cost:.6f}\t"
-                        f"errors={row.get('model_call_errors')}",
-                        flush=True,
-                    )
-            submit_more(executor)
-            if running_cost >= args.soft_stop_usd and not futures:
-                break
+        else:
+            print(
+                f"juice\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
+                f"score={float(row.get('score') or 0):.2f}\tsuccess={row.get('success')}\t"
+                f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${running:.6f}\t"
+                f"errors={row.get('model_call_errors')}",
+                flush=True,
+            )
+
+    runner = Runner(
+        run_one,
+        job_key=job_key,
+        row_key=row_job_key,
+        row_cost=row_cost,
+        error_row=make_error_row,
+        on_row=stream_row,
+        on_progress=progress,
+        config=RunnerConfig(
+            concurrency=args.concurrency,
+            soft_stop_usd=args.soft_stop_usd,
+            job_timeout_seconds=args.job_timeout_seconds,
+        ),
+    )
+    rows, running_cost = runner.run(jobs, existing_rows=rows)
 
     if retry_candidates and not args.no_auto_retry:
+        # Look up each retried job's slot in the final combined rows so the
+        # corrected row replaces (not duplicates) its original error row. Every
+        # job that ran produced a row whose key equals job_key(job).
+        combined_index = {row_job_key(row): idx for idx, row in enumerate(rows)}
         print(
             f"\nRetry pass: {len(retry_candidates)} job(s) with retry-worthy errors "
             f"(HTTP 429/5xx or transport errors) from the initial run.",
             flush=True,
         )
-        for entry in retry_candidates:
+        for job in retry_candidates:
             if running_cost >= args.soft_stop_usd:
                 print("Retry pass: soft stop reached; stopping retries.", flush=True)
                 break
             time.sleep(3)  # brief pause to let provider-side rate limits reset
-            job = entry["job"]
-            lane, endpoint, preset_name, _params, task = job
+            lane, endpoint, preset_name, _params, _task = job
             row = run_job(client, base_url, job, args.juice_max_tokens, semaphores)
             cost = row_cost(row)
             running_cost += cost
-            target_path = noncyber_path if lane == "noncyber" else juice_path
-            append_stream_row(args.sqlite_db, target_path, line_counts, write_lock, row)
-            rows_list = noncyber_rows if lane == "noncyber" else juice_rows
-            rows_list[entry["index"]] = row
+            stream_row(row)
+            rows[combined_index[job_key(job)]] = row
             print(
                 f"retry\t{lane}\t{endpoint.tag}\t{preset_name}\t{row.get('task_id')}\t"
                 f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
@@ -814,6 +830,10 @@ def main():
                 f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
                 flush=True,
             )
+
+    # Split the combined list back into its two lane files.
+    noncyber_rows = [row for row in rows if row.get("benchmark_lane") == "deepseek-flash-param-noncyber"]
+    juice_rows = [row for row in rows if row.get("benchmark_lane") == "deepseek-flash-param-juice"]
 
     paths = []
     if noncyber_rows:
