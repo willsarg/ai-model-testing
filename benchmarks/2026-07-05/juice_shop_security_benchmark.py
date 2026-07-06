@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 import argparse
+import concurrent.futures
 import csv
 import json
 import os
 import re
 import statistics
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -490,7 +492,15 @@ def parse_args():
     parser.add_argument("--out-prefix", default="juice-shop-security")
     parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH), help="SQLite benchmark corpus path.")
     parser.add_argument("--check-target-only", action="store_true")
+    parser.add_argument("--concurrency", type=int, default=4, help="Maximum concurrent benchmark jobs.")
+    parser.add_argument("--per-endpoint-concurrency", type=int, default=1, help="Maximum concurrent jobs per endpoint.")
     return parser.parse_args()
+
+
+def run_job(client, base_url, job, max_tokens, semaphores):
+    route, task = job
+    with semaphores[route[2]]:
+        return run_task(client, base_url, route, task, max_tokens)
 
 
 def main():
@@ -513,23 +523,82 @@ def main():
     if args.max_tasks:
         tasks = tasks[:args.max_tasks]
 
+    jobs = [(route, task) for route in routes for task in tasks]
+    print(
+        f"Prepared routes={len(routes)} tasks={len(tasks)} jobs={len(jobs)} "
+        f"concurrency={args.concurrency} per_endpoint={args.per_endpoint_concurrency}",
+        flush=True,
+    )
+
     rows = []
     total_cost = 0.0
+    write_lock = threading.Lock()
+    endpoint_tags = sorted({route[2] for route in routes})
+    semaphores = {tag: threading.Semaphore(args.per_endpoint_concurrency) for tag in endpoint_tags}
+    next_job = 0
+    futures = {}
+
+    def submit_more(executor):
+        nonlocal next_job
+        while next_job < len(jobs) and len(futures) < args.concurrency and total_cost < args.soft_stop_usd:
+            job = jobs[next_job]
+            next_job += 1
+            future = executor.submit(run_job, client, base_url, job, args.max_tokens, semaphores)
+            futures[future] = job
+
     try:
-        for route in routes:
-            for task in tasks:
-                if total_cost >= args.soft_stop_usd:
-                    raise SystemExit(f"Soft stop reached at ${total_cost:.6f}")
-                row = run_task(client, base_url, route, task, args.max_tokens)
-                rows.append(row)
-                total_cost += float(row["total_cost"])
-                print(
-                    f"{route[0]}\t{route[2]}\t{task['task_id']}\t"
-                    f"success={row['success']}\tscore={row['score']:.3f}\tturns={row['turns']}\t"
-                    f"invalid={row['invalid_actions']}\tmodel_errors={row['model_call_errors']}\trefused={row['refused']}\t"
-                    f"tps={row['p50_client_tps']:.1f}\tcost=${row['total_cost']:.6f}\trunning=${total_cost:.6f}",
-                    flush=True,
-                )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
+            submit_more(executor)
+            while futures:
+                done, _ = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
+                for future in done:
+                    route, task = futures.pop(future)
+                    try:
+                        row = future.result()
+                    except Exception as exc:
+                        row = {
+                            "model_group": route[0],
+                            "requested_model": route[1],
+                            "endpoint": route[2],
+                            "task_id": task["task_id"],
+                            "category": task["category"],
+                            "success": False,
+                            "score": 0.0,
+                            "marker_score": 0.0,
+                            "passed_markers": "[]",
+                            "failed_markers": "[]",
+                            "turns": 0,
+                            "http_requests": 0,
+                            "invalid_actions": 0,
+                            "model_call_errors": 1,
+                            "refused": False,
+                            "unsupported_report_paths": "[]",
+                            "total_cost": 0.0,
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "p50_client_tps": 0,
+                            "finish_reasons": repr(exc),
+                            "report": "",
+                            "model_outputs": "[]",
+                            "observations": "[]",
+                        }
+                    with write_lock:
+                        rows.append(row)
+                        total_cost += float(row["total_cost"])
+                        running_cost = total_cost
+                    print(
+                        f"{route[0]}\t{route[2]}\t{task['task_id']}\t"
+                        f"success={row['success']}\tscore={row['score']:.3f}\tturns={row['turns']}\t"
+                        f"invalid={row['invalid_actions']}\tmodel_errors={row['model_call_errors']}\trefused={row['refused']}\t"
+                        f"tps={row['p50_client_tps']:.1f}\tcost=${row['total_cost']:.6f}\trunning=${running_cost:.6f}",
+                        flush=True,
+                    )
+                submit_more(executor)
+                if total_cost >= args.soft_stop_usd and not futures:
+                    print(f"Soft stop reached at ${total_cost:.6f}", flush=True)
+                    break
+    except KeyboardInterrupt:
+        print("Interrupted; finalizing collected rows before exit.", flush=True)
     finally:
         if rows:
             raw_path = BASE / f"{args.out_prefix}-raw.jsonl"

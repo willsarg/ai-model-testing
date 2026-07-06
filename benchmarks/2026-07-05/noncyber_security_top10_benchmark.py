@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import concurrent.futures
 import csv
 import importlib.util
 import json
@@ -6,6 +7,7 @@ import os
 import statistics
 import argparse
 import sys
+import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -230,6 +232,12 @@ def write_markdown(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def run_job(client, job, max_tokens, semaphores):
+    model_group, model, endpoint, task = job
+    with semaphores[endpoint]:
+        return provider_bench.call_route(client, model_group, model, endpoint, task, 1, max_tokens)
+
+
 def import_sqlite(db_path, raw_path):
     if not db_path:
         return
@@ -257,6 +265,8 @@ def main():
     parser.add_argument("--soft-stop-usd", type=float, default=SOFT_STOP_USD)
     parser.add_argument("--force", action="store_true", help="Delete existing artifacts for --out-prefix before running.")
     parser.add_argument("--no-resume", action="store_true", help="Do not skip already completed rows for this prefix.")
+    parser.add_argument("--concurrency", type=int, default=4, help="Maximum concurrent benchmark jobs.")
+    parser.add_argument("--per-endpoint-concurrency", type=int, default=1, help="Maximum concurrent jobs per endpoint.")
     args = parser.parse_args()
     client = make_client()
     benchmark_lane = args.benchmark_lane or args.out_prefix
@@ -291,38 +301,76 @@ def main():
     if not args.no_resume:
         completed = {row_key(row) for row in rows if is_row_done(row)}
     total = sum(row_cost(row) for row in rows)
+    jobs = [
+        (model_group, model, endpoint, task)
+        for model_group, model, endpoint in routes
+        for task in tasks
+        if (model_group, model, endpoint, task.task_id) not in completed
+    ]
     print(
         f"Prepared routes={len(routes)} tasks={len(tasks)} existing_rows={len(rows)} "
-        f"skipped_existing={len(completed)} existing_cost=${total:.6f}",
+        f"skipped_existing={len(completed)} existing_cost=${total:.6f} "
+        f"concurrency={args.concurrency} per_endpoint={args.per_endpoint_concurrency}",
         flush=True,
     )
+
+    write_lock = threading.Lock()
+    endpoint_tags = sorted({endpoint for _, _, endpoint in routes})
+    semaphores = {tag: threading.Semaphore(args.per_endpoint_concurrency) for tag in endpoint_tags}
+    next_job = 0
+    futures = {}
+
+    def submit_more(executor):
+        nonlocal next_job
+        while next_job < len(jobs) and len(futures) < args.concurrency and total < args.soft_stop_usd:
+            job = jobs[next_job]
+            next_job += 1
+            future = executor.submit(run_job, client, job, args.max_tokens, semaphores)
+            futures[future] = job
+
     try:
-        for model_group, model, endpoint in routes:
-            for task in tasks:
-                if total >= args.soft_stop_usd:
-                    raise SystemExit(f"Soft stop reached: ${total:.6f}")
-                key = (model_group, model, endpoint, task.task_id)
-                if key in completed:
-                    continue
-                row = provider_bench.call_route(client, model_group, model, endpoint, task, 1, args.max_tokens)
-                row["benchmark_lane"] = benchmark_lane
-                row["run_out_prefix"] = args.out_prefix
-                cost = row_cost(row)
-                if key in row_index:
-                    total -= row_cost(rows[row_index[key]])
-                    rows[row_index[key]] = row
-                else:
-                    row_index[key] = len(rows)
-                    rows.append(row)
-                append_jsonl(raw_path, row)
-                total += cost
-                print(
-                    f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
-                    f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
-                    f"cost=${cost:.6f}\trunning=${total:.6f}\t"
-                    f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                    flush=True,
-                )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
+            submit_more(executor)
+            while futures:
+                done, _ = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
+                for future in done:
+                    job = futures.pop(future)
+                    model_group, model, endpoint, task = job
+                    key = (model_group, model, endpoint, task.task_id)
+                    try:
+                        row = future.result()
+                    except Exception as exc:
+                        row = {
+                            "model_group": model_group,
+                            "requested_model": model,
+                            "endpoint": endpoint,
+                            "task_id": task.task_id,
+                            "score": 0,
+                            "status_error": repr(exc),
+                        }
+                    row["benchmark_lane"] = benchmark_lane
+                    row["run_out_prefix"] = args.out_prefix
+                    cost = row_cost(row)
+                    with write_lock:
+                        if key in row_index:
+                            total -= row_cost(rows[row_index[key]])
+                            rows[row_index[key]] = row
+                        else:
+                            row_index[key] = len(rows)
+                            rows.append(row)
+                        append_jsonl(raw_path, row)
+                        total += cost
+                    print(
+                        f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
+                        f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+                        f"cost=${cost:.6f}\trunning=${total:.6f}\t"
+                        f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                        flush=True,
+                    )
+                submit_more(executor)
+                if total >= args.soft_stop_usd and not futures:
+                    print(f"Soft stop reached: ${total:.6f}", flush=True)
+                    break
     except KeyboardInterrupt:
         print("Interrupted; finalizing streamed rows before exit.", flush=True)
     finally:
