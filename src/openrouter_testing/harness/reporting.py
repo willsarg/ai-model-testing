@@ -33,3 +33,23 @@ def read_jsonl(path):
             if line.strip():
                 rows.append(json.loads(line))
     return rows
+
+
+def import_sqlite(db_path, paths):
+    """Force-reimport each raw JSONL in ``paths`` into the SQLite corpus.
+
+    ``db_path`` falsy -> no-op (the harnesses accept an empty --sqlite-db to skip
+    persistence). Every harness had its own copy of this; single-file callers now
+    pass a one-element list. benchmark_db is imported lazily so importing this
+    module never pulls in the DB layer.
+    """
+    if not db_path:
+        return
+    from openrouter_testing import benchmark_db
+
+    con = benchmark_db.connect(db_path)
+    benchmark_db.init_db(con)
+    for path in paths:
+        result = benchmark_db.import_jsonl_file(con, path, force=True)
+        print(f"SQLite import: {result['results']} results from {Path(path).name} -> {db_path}")
+    con.close()

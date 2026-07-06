@@ -11,7 +11,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import import_sqlite, write_jsonl  # noqa: F401
 from openrouter_testing.harness.agentic import run_tool_loop
 from openrouter_testing.openrouter_client import chat_text, make_client, send_chat
 from openrouter_testing.harness.webagent import (  # noqa: F401
@@ -221,17 +221,6 @@ def write_markdown(path, summary, total_cost, base_url):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def import_sqlite(db_path, raw_path):
-    if not db_path:
-        return
-    from openrouter_testing import benchmark_db
-
-    con = benchmark_db.connect(db_path)
-    benchmark_db.init_db(con)
-    result = benchmark_db.import_jsonl_file(con, raw_path, force=True)
-    con.close()
-    print(f"SQLite import: {result['results']} results from {Path(raw_path).name} -> {db_path}")
-
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -360,7 +349,7 @@ class JuiceShopBenchmark(Benchmark):
         summary = aggregate(rows)
         write_summary(summary_path, summary)
         write_markdown(md_path, summary, total_cost, self.base_url)
-        import_sqlite(self.sqlite_db, raw_path)
+        import_sqlite(self.sqlite_db, [raw_path])
         print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
 
 

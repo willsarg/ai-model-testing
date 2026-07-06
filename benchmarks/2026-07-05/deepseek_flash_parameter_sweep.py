@@ -17,7 +17,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import read_jsonl, write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl  # noqa: F401
 from openrouter_testing.harness.model_call import summarize_chat_call
 from openrouter_testing.harness.agentic import run_tool_loop
 from openrouter_testing.openrouter_client import (
@@ -401,18 +401,6 @@ def write_markdown(path, rows, total_cost):
         )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-
-def import_sqlite(db_path, paths):
-    if not db_path:
-        return
-    from openrouter_testing import benchmark_db
-
-    con = benchmark_db.connect(db_path)
-    benchmark_db.init_db(con)
-    for path in paths:
-        result = benchmark_db.import_jsonl_file(con, path, force=True)
-        print(f"SQLite import: {result['results']} results from {path.name} -> {db_path}")
-    con.close()
 
 
 def append_stream_row(db_path, path, line_counts, lock, row):

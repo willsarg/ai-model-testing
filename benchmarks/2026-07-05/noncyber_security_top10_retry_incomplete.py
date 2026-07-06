@@ -10,7 +10,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.openrouter_client import make_client
-from openrouter_testing.harness.reporting import read_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import import_sqlite, read_jsonl  # noqa: F401
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
@@ -125,19 +125,6 @@ def write_tsv(path, rows):
         writer.writeheader()
         writer.writerows(rows)
 
-
-def import_sqlite(db_path, paths):
-    if not db_path:
-        return
-    from openrouter_testing import benchmark_db
-
-    con = benchmark_db.connect(db_path)
-    benchmark_db.init_db(con)
-    for path in paths:
-        if path.exists():
-            result = benchmark_db.import_jsonl_file(con, path, force=True)
-            print(f"SQLite import: {result['results']} results from {path.name} -> {db_path}")
-    con.close()
 
 
 def main():

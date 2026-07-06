@@ -14,7 +14,7 @@ from pathlib import Path
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.openrouter_client import is_retry_worthy, make_client
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import read_jsonl, write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl  # noqa: F401
 
 # Endpoint-cap helpers now live in the package so every harness clamps the same
 # way; re-exported here for back-compat (callers/tests reach these as module
@@ -248,17 +248,6 @@ def run_job(client, job, max_tokens, semaphores, route_caps=None):
         return provider_bench.call_route(client, model_group, model, endpoint, task, 1, effective)
 
 
-def import_sqlite(db_path, raw_path):
-    if not db_path:
-        return
-    from openrouter_testing import benchmark_db
-
-    con = benchmark_db.connect(db_path)
-    benchmark_db.init_db(con)
-    result = benchmark_db.import_jsonl_file(con, raw_path, force=True)
-    con.close()
-    print(f"SQLite import: {result['results']} results from {Path(raw_path).name} -> {db_path}")
-
 
 class NoncyberBenchmark(Benchmark):
     """Concurrent single-shot matrix with resume + row streaming -- the example
@@ -352,7 +341,7 @@ class NoncyberBenchmark(Benchmark):
         write_summary_tsv(self.summary_path, summary)
         write_markdown(self.md_path, summary, total_cost, task_count=len(self.tasks),
                        max_tokens=self.max_tokens, title=self.title)
-        import_sqlite(self.sqlite_db, self.raw_path)
+        import_sqlite(self.sqlite_db, [self.raw_path])
         print(f"Wrote {self.raw_path.name}, {self.raw_tsv_path.name}, {self.summary_path.name}, {self.md_path.name}")
         print(f"Total measured cost: ${total_cost:.6f}")
 

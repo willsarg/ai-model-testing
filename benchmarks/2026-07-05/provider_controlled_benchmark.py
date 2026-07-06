@@ -15,7 +15,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import import_sqlite, write_jsonl  # noqa: F401
 from openrouter_testing.harness.model_call import meta_native_fields
 from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
@@ -316,17 +316,6 @@ def write_summary_tsv(path, rows):
             writer.writerow(out)
 
 
-def import_sqlite(db_path, raw_path):
-    if not db_path:
-        return
-    from openrouter_testing import benchmark_db
-
-    con = benchmark_db.connect(db_path)
-    benchmark_db.init_db(con)
-    result = benchmark_db.import_jsonl_file(con, raw_path, force=True)
-    con.close()
-    print(f"SQLite import: {result['results']} results from {Path(raw_path).name} -> {db_path}")
-
 
 class ProviderControlledBenchmark(Benchmark):
     """Single-shot benchmark: one provider-pinned call_route per (route, task),
@@ -395,7 +384,7 @@ class ProviderControlledBenchmark(Benchmark):
         write_jsonl(raw_path, rows)
         write_tsv(BASE / "provider-controlled-raw.tsv", rows)
         write_summary_tsv(BASE / "provider-controlled-summary.tsv", aggregate(rows))
-        import_sqlite(self.sqlite_db, raw_path)
+        import_sqlite(self.sqlite_db, [raw_path])
         print(f"\nTotal controlled benchmark measured cost: ${total_cost:.6f}")
 
 

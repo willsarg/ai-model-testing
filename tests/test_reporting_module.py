@@ -62,3 +62,34 @@ def test_harness_reexports_write_jsonl(name):
 def test_harness_reexports_read_jsonl(name):
     module = _load(name)
     assert module.read_jsonl is reporting.read_jsonl
+
+
+@pytest.mark.parametrize("name", [
+    "noncyber_security_top10_benchmark",
+    "deepseek_flash_parameter_sweep",
+    "frontier_full_suite_benchmark",
+    "juice_shop_security_benchmark",
+    "provider_controlled_benchmark",
+])
+def test_harness_reexports_import_sqlite(name):
+    module = _load(name)
+    assert module.import_sqlite is reporting.import_sqlite
+
+
+def test_import_sqlite_empty_db_is_noop(tmp_path):
+    # falsy db_path -> no persistence, no crash (harnesses accept empty --sqlite-db)
+    raw = tmp_path / "noncyber-security-top10-raw.jsonl"
+    reporting.write_jsonl(raw, [{"a": 1}])
+    reporting.import_sqlite("", [raw])  # must not raise or create anything
+
+
+def test_import_sqlite_imports_rows(tmp_path):
+    import sqlite3
+    raw = tmp_path / "noncyber-security-top10-raw.jsonl"
+    reporting.write_jsonl(raw, [{"model_group": "g", "requested_model": "m", "endpoint": "e",
+                                 "task_id": "t", "benchmark_lane": "noncyber-security-top10",
+                                 "score": 1.0, "output_text": "x", "finish_reason": "stop", "cost": 0.001}])
+    db = tmp_path / "corpus.sqlite"
+    reporting.import_sqlite(str(db), [raw])
+    assert db.exists()
+    assert sqlite3.connect(db).execute("select count(*) from results").fetchone()[0] == 1
