@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, load_project_env
+from openrouter_testing.harness.runner import Runner, RunnerConfig
 from openrouter_testing.openrouter_client import make_client
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -221,6 +222,12 @@ def parse_args():
         default="length-only",
         help="Rerun all routes or only routes that had length finishes in provider-controlled-summary.tsv.",
     )
+    parser.add_argument("--concurrency", type=int, default=1, help="Maximum concurrent benchmark jobs. Default 1 (serial, provider-respectful).")
+    parser.add_argument(
+        "--job-timeout-seconds", type=float, default=600.0,
+        help="Give up waiting on a single job after this long and record it as a timeout error, "
+             "rather than let one stuck call block the run indefinitely.",
+    )
     return parser.parse_args()
 
 
@@ -237,27 +244,63 @@ def main():
     args = parse_args()
     client = make_client()
 
-    rows = []
-    total = 0.0
     routes = selected_routes(args.mode)
     print(f"Selected {len(routes)} routes in {args.mode} mode; {len(provider_bench.TASKS)} tasks each.", flush=True)
+
+    jobs = [(model_group, model, endpoint, task) for model_group, model, endpoint in routes for task in provider_bench.TASKS]
+
+    def run_one(job):
+        model_group, model, endpoint, task = job
+        return provider_bench.call_route(client, model_group, model, endpoint, task, 1, MAX_TOKENS)
+
+    def job_key(job):
+        model_group, model, endpoint, task = job
+        return (model_group, model, endpoint, task.task_id)
+
+    def make_error_row(job, status_error):
+        model_group, model, endpoint, task = job
+        return {
+            "model_group": model_group,
+            "requested_model": model,
+            "endpoint": endpoint,
+            "task_id": task.task_id,
+            "score": 0,
+            "status_error": status_error,
+            "rerun_max_tokens": MAX_TOKENS,
+        }
+
+    def stamp(row, job):
+        row["rerun_max_tokens"] = MAX_TOKENS
+
+    def progress(job, row, cost, running):
+        model_group, model, endpoint, task = job
+        print(
+            f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
+            f"match={row.get('route_matched')}\tscore={float(row.get('score') or 0):.2f}\t"
+            f"finish={row.get('finish_reason')}\tlat={row.get('latency_ms')}\tcost=${cost:.6f}\t"
+            f"running=${running:.6f}\terr={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+            flush=True,
+        )
+
+    rows = []
+    total = 0.0
+    runner = Runner(
+        run_one,
+        job_key=job_key,
+        row_key=provider_bench.row_key,
+        row_cost=provider_bench.row_cost,
+        error_row=make_error_row,
+        stamp_row=stamp,
+        on_progress=progress,
+        config=RunnerConfig(concurrency=args.concurrency, soft_stop_usd=SOFT_STOP_USD, job_timeout_seconds=args.job_timeout_seconds),
+    )
     try:
-        for model_group, model, endpoint in routes:
-            for task in provider_bench.TASKS:
-                if total >= SOFT_STOP_USD:
-                    raise SystemExit(f"Soft stop reached: ${total:.4f}")
-                row = provider_bench.call_route(client, model_group, model, endpoint, task, 1, MAX_TOKENS)
-                row["rerun_max_tokens"] = MAX_TOKENS
-                rows.append(row)
-                cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
-                total += cost
-                print(
-                    f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
-                    f"match={row.get('route_matched')}\tscore={float(row.get('score') or 0):.2f}\t"
-                    f"finish={row.get('finish_reason')}\tlat={row.get('latency_ms')}\tcost=${cost:.6f}\t"
-                    f"running=${total:.6f}\terr={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                    flush=True,
-                )
+        # existing_rows=rows so the Runner appends in place -- partial results
+        # survive a soft stop or interrupt for the writes below. The Runner
+        # already catches KeyboardInterrupt internally; the except here honors
+        # the AGENTS.md invariant (catch SystemExit alongside KeyboardInterrupt)
+        # for anything raised outside the Runner's own loop.
+        rows, total = runner.run(jobs, existing_rows=rows)
     except (KeyboardInterrupt, SystemExit):
         print("\nStopped (soft stop or interrupt); writing partial rerun artifacts.", flush=True)
 

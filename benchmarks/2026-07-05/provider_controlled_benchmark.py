@@ -14,6 +14,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing.harness.runner import Runner, RunnerConfig
 from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -235,6 +236,22 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
     }
 
 
+# Row identity/cost helpers shared with provider_controlled_rerun_no_length.py
+# (it imports this module as provider_bench) so both drive the shared Runner the
+# same way.
+def row_key(row):
+    return (
+        row.get("model_group"),
+        row.get("requested_model"),
+        row.get("endpoint"),
+        row.get("task_id"),
+    )
+
+
+def row_cost(row):
+    return float(row.get("cost") or row.get("total_cost_meta") or 0)
+
+
 def write_jsonl(path, rows):
     with path.open("w", encoding="utf-8") as f:
         for row in rows:
@@ -328,10 +345,14 @@ def main():
     BASE.mkdir(parents=True, exist_ok=True)
     parser = argparse.ArgumentParser()
     parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH), help="SQLite benchmark corpus path.")
+    parser.add_argument("--concurrency", type=int, default=1, help="Maximum concurrent benchmark jobs. Default 1 (serial, provider-respectful).")
+    parser.add_argument(
+        "--job-timeout-seconds", type=float, default=600.0,
+        help="Give up waiting on a single job after this long and record it as a timeout error, "
+             "rather than let one stuck call block the run indefinitely.",
+    )
     args = parser.parse_args()
     client = make_client()
-    rows = []
-    total = 0.0
     soft_stop = 3.0
     # 700 was chronically too tight -- reasoning-capable models routinely burn
     # 700-1800 tokens on reasoning alone before ever reaching a visible answer,
@@ -339,22 +360,53 @@ def main():
     # is by tokens actually used, not this ceiling, so raising it is free for
     # calls that don't need it.
     max_tokens = 4096
+
+    jobs = [(model_group, model, endpoint, task) for model_group, model, endpoint in ROUTES for task in TASKS]
+
+    def run_one(job):
+        model_group, model, endpoint, task = job
+        return call_route(client, model_group, model, endpoint, task, 1, max_tokens)
+
+    def job_key(job):
+        model_group, model, endpoint, task = job
+        return (model_group, model, endpoint, task.task_id)
+
+    def make_error_row(job, status_error):
+        model_group, model, endpoint, task = job
+        return {
+            "model_group": model_group,
+            "requested_model": model,
+            "endpoint": endpoint,
+            "task_id": task.task_id,
+            "score": 0,
+            "status_error": status_error,
+        }
+
+    def progress(job, row, cost, running):
+        model_group, model, endpoint, task = job
+        print(
+            f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
+            f"match={row.get('route_matched')}\tscore={float(row.get('score') or 0):.2f}\t"
+            f"finish={row.get('finish_reason')}\tlat={row.get('latency_ms')}\tcost=${cost:.6f}\t"
+            f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+            flush=True,
+        )
+
+    rows = []
+    runner = Runner(
+        run_one,
+        job_key=job_key,
+        row_key=row_key,
+        row_cost=row_cost,
+        error_row=make_error_row,
+        on_progress=progress,
+        config=RunnerConfig(concurrency=args.concurrency, soft_stop_usd=soft_stop, job_timeout_seconds=args.job_timeout_seconds),
+    )
+    total = 0.0
     try:
-        for model_group, model, endpoint in ROUTES:
-            for task in TASKS:
-                if total >= soft_stop:
-                    raise SystemExit(f"Soft stop reached: ${total:.4f}")
-                row = call_route(client, model_group, model, endpoint, task, 1, max_tokens)
-                rows.append(row)
-                cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
-                total += cost
-                print(
-                    f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
-                    f"match={row.get('route_matched')}\tscore={float(row.get('score') or 0):.2f}\t"
-                    f"finish={row.get('finish_reason')}\tlat={row.get('latency_ms')}\tcost=${cost:.6f}\t"
-                    f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                    flush=True,
-                )
+        # existing_rows=rows so the Runner appends in place -- a soft stop or
+        # interrupt still leaves partial results for the finally to flush.
+        rows, total = runner.run(jobs, existing_rows=rows)
     finally:
         if rows:
             raw_path = BASE / "provider-controlled-raw.jsonl"
