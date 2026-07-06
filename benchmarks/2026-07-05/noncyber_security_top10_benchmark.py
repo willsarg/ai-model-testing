@@ -9,6 +9,7 @@ import statistics
 import argparse
 import sys
 import threading
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -337,6 +338,16 @@ def main():
     parser.add_argument("--no-resume", action="store_true", help="Do not skip already completed rows for this prefix.")
     parser.add_argument("--concurrency", type=int, default=4, help="Maximum concurrent benchmark jobs.")
     parser.add_argument("--per-endpoint-concurrency", type=int, default=1, help="Maximum concurrent jobs per endpoint.")
+    parser.add_argument(
+        "--job-timeout-seconds", type=float, default=600.0,
+        help="Give up waiting on a single job after this long and record it as a timeout error, "
+             "rather than let one stuck job block the scheduler indefinitely. A ThreadPoolExecutor "
+             "worker can't be forcibly killed, so the underlying thread (and the provider semaphore "
+             "it holds) may stay stuck for the rest of the run -- but giving up frees the SCHEDULER "
+             "to keep working on every other provider instead of the whole run freezing. Any other "
+             "queued job on the same stuck provider will individually hit this same timeout too, "
+             "rather than queuing forever behind a semaphore that will never be released.",
+    )
     args = parser.parse_args()
     client = make_client()
     benchmark_lane = args.benchmark_lane or args.out_prefix
@@ -393,6 +404,21 @@ def main():
     semaphores = {company: threading.Semaphore(args.per_endpoint_concurrency) for company in companies}
     next_job = 0
     futures = {}
+    submitted_at = {}
+    # A ThreadPoolExecutor worker running a genuinely stuck call can't be
+    # forcibly killed -- future.cancel() is a no-op once a future has started
+    # running. Observed live: a single hung deepinfra call held that
+    # provider's semaphore forever, and once enough deepinfra jobs queued up
+    # behind it, they consumed the ENTIRE concurrency budget with futures
+    # that would never complete, freezing unrelated providers (together,
+    # nextbit, wandb) too -- concurrent.futures.wait() with no timeout will
+    # happily wait forever for that. Polling with a short timeout lets us
+    # notice and give up on any individual job past --job-timeout-seconds
+    # without ever blocking indefinitely on one. The poll interval must never
+    # exceed the timeout itself, or a timed-out job wouldn't be noticed until
+    # the NEXT poll boundary -- negligible slack for the 600s default, but a
+    # real correctness gap for any --job-timeout-seconds smaller than 5s.
+    poll_interval_seconds = min(5.0, max(args.job_timeout_seconds, 0.1))
 
     def submit_more(executor):
         nonlocal next_job
@@ -401,16 +427,33 @@ def main():
             next_job += 1
             future = executor.submit(run_job, client, job, args.max_tokens, semaphores, route_caps)
             futures[future] = job
+            submitted_at[future] = time.monotonic()
 
+    # Not using `with ThreadPoolExecutor(...) as executor` deliberately: its
+    # __exit__ calls shutdown(wait=True), which blocks until EVERY submitted
+    # future finishes -- including ones we've already given up on above. That
+    # would silently undo the whole point of --job-timeout-seconds right at
+    # the finish line. shutdown(wait=False) below lets this function return
+    # (and the finally block flush results) without waiting on a thread that
+    # may never finish; Python's own interpreter-exit machinery may still
+    # briefly wait on it at process teardown, but that's after all of our own
+    # data-writing logic has already run.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency)
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
-            submit_more(executor)
-            while futures:
-                done, _ = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
-                for future in done:
-                    job = futures.pop(future)
-                    model_group, model, endpoint, task = job
-                    key = (model_group, model, endpoint, task.task_id)
+        submit_more(executor)
+        while futures:
+            done, _ = concurrent.futures.wait(futures, timeout=poll_interval_seconds, return_when=concurrent.futures.FIRST_COMPLETED)
+            now = time.monotonic()
+            timed_out = [
+                f for f in futures
+                if f not in done and now - submitted_at.get(f, now) > args.job_timeout_seconds
+            ]
+            for future in done | set(timed_out):
+                job = futures.pop(future)
+                submitted_at.pop(future, None)
+                model_group, model, endpoint, task = job
+                key = (model_group, model, endpoint, task.task_id)
+                if future in done:
                     try:
                         row = future.result()
                     except Exception as exc:
@@ -422,32 +465,42 @@ def main():
                             "score": 0,
                             "status_error": repr(exc),
                         }
-                    row["benchmark_lane"] = benchmark_lane
-                    row["run_out_prefix"] = args.out_prefix
-                    cost = row_cost(row)
-                    with write_lock:
-                        if key in row_index:
-                            total -= row_cost(rows[row_index[key]])
-                            rows[row_index[key]] = row
-                        else:
-                            row_index[key] = len(rows)
-                            rows.append(row)
-                        append_jsonl(raw_path, row)
-                        total += cost
-                    print(
-                        f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
-                        f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
-                        f"cost=${cost:.6f}\trunning=${total:.6f}\t"
-                        f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                        flush=True,
-                    )
-                submit_more(executor)
-                if total >= args.soft_stop_usd and not futures:
-                    print(f"Soft stop reached: ${total:.6f}", flush=True)
-                    break
+                else:
+                    row = {
+                        "model_group": model_group,
+                        "requested_model": model,
+                        "endpoint": endpoint,
+                        "task_id": task.task_id,
+                        "score": 0,
+                        "status_error": f"job_timeout_after_{args.job_timeout_seconds:.0f}s",
+                    }
+                row["benchmark_lane"] = benchmark_lane
+                row["run_out_prefix"] = args.out_prefix
+                cost = row_cost(row)
+                with write_lock:
+                    if key in row_index:
+                        total -= row_cost(rows[row_index[key]])
+                        rows[row_index[key]] = row
+                    else:
+                        row_index[key] = len(rows)
+                        rows.append(row)
+                    append_jsonl(raw_path, row)
+                    total += cost
+                print(
+                    f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
+                    f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+                    f"cost=${cost:.6f}\trunning=${total:.6f}\t"
+                    f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                    flush=True,
+                )
+            submit_more(executor)
+            if total >= args.soft_stop_usd and not futures:
+                print(f"Soft stop reached: ${total:.6f}", flush=True)
+                break
     except KeyboardInterrupt:
         print("Interrupted; finalizing streamed rows before exit.", flush=True)
     finally:
+        executor.shutdown(wait=False)
         if rows:
             # Rewrite from memory so a forced run or resumed run leaves one
             # consistently formatted file even though rows stream during calls.

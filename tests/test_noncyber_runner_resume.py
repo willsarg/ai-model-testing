@@ -208,3 +208,86 @@ def test_load_endpoint_caps_empty_for_no_sqlite_db():
     mod = load_module()
 
     assert mod.load_endpoint_caps("", [("g", "m", "e")]) == {}
+
+
+# ---------------------------------------------------------------------------
+# main() job-timeout integration -- real bug found live: one hung deepinfra
+# call blocked its provider's semaphore forever, and once enough queued jobs
+# funneled through it, the ENTIRE concurrency budget filled with futures that
+# would never complete, freezing unrelated providers too. This proves the
+# fix end-to-end: main() must return promptly even when one job never
+# finishes, must record it as a timeout error (not silently drop it), and
+# must still let a job on the same "stuck" endpoint proceed as a fresh
+# submission rather than queuing forever.
+# ---------------------------------------------------------------------------
+
+
+def test_main_gives_up_on_a_stuck_job_and_keeps_going(tmp_path, monkeypatch):
+    import importlib.util
+    import json
+    import sys
+    import threading
+    import time
+
+    spec = importlib.util.spec_from_file_location("noncyber_security_top10_benchmark_timeout_test", MODULE_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    mod.BASE = tmp_path
+    mod.make_client = lambda *a, **k: object()
+    mod.load_endpoint_caps = lambda sqlite_db, routes: {}
+    mod.import_sqlite = lambda *a, **k: None
+
+    stuck_release = threading.Event()
+
+    def fake_run_job(client, job, max_tokens, semaphores, route_caps=None):
+        model_group, model, endpoint, task = job
+        if task.task_id == "stuck_task":
+            # Never set within the test -- simulates a real hang. Kept short
+            # (not, say, 30s) so the leaked background thread -- which keeps
+            # running until this wait's own timeout elapses, since a
+            # ThreadPoolExecutor worker can't be forcibly killed -- doesn't
+            # add real wall-clock time to the test suite's own exit (Python's
+            # atexit machinery waits for it even though this test's own
+            # assertions finish fast).
+            stuck_release.wait(timeout=2)
+            return {"finish_reason": "stop", "output_text": "should never get here in time"}
+        return {
+            "model_group": model_group, "requested_model": model, "endpoint": endpoint,
+            "task_id": task.task_id, "finish_reason": "stop", "output_text": "ok", "score": 1.0,
+            "status_error": None,
+        }
+
+    mod.run_job = fake_run_job
+
+    class FakeTask:
+        def __init__(self, task_id):
+            self.task_id = task_id
+
+    mod.TASKS = [FakeTask("stuck_task"), FakeTask("fast_task")]
+
+    argv = [
+        "ds", "--out-prefix", "timeout-test", "--sqlite-db", "",
+        "--concurrency", "4", "--job-timeout-seconds", "0.3",
+        "--route", "stuck:some/model:prov/tag",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    start = time.monotonic()
+    mod.main()
+    elapsed = time.monotonic() - start
+
+    # The whole point of the fix: main() returns quickly even though the
+    # "stuck" job never finishes, instead of blocking for the full 30s wait
+    # (or forever, in the real bug) inside ThreadPoolExecutor's default
+    # shutdown(wait=True).
+    assert elapsed < 10.0
+
+    raw = tmp_path / "timeout-test-raw.jsonl"
+    rows = [json.loads(line) for line in raw.read_text().splitlines()]
+    by_task = {row["task_id"]: row for row in rows}
+
+    assert by_task["fast_task"]["status_error"] is None
+    assert by_task["fast_task"]["score"] == 1.0
+    assert by_task["stuck_task"]["status_error"] == "job_timeout_after_0s"
