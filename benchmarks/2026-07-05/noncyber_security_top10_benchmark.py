@@ -16,6 +16,11 @@ from pathlib import Path
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.openrouter_client import is_retry_worthy, make_client
 
+# Endpoint-cap helpers now live in the package so every harness clamps the same
+# way; re-exported here for back-compat (callers/tests reach these as module
+# globals, and main() calls the module-global name so monkeypatching still works).
+from openrouter_testing.catalog import effective_max_tokens, load_endpoint_caps  # noqa: F401
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
 spec = importlib.util.spec_from_file_location("provider_bench", SCRIPT_DIR / "provider_controlled_benchmark.py")
@@ -251,43 +256,6 @@ def build_interleaved_jobs(routes, tasks, completed):
     for job_list in itertools.zip_longest(*per_route_jobs):
         jobs.extend(job for job in job_list if job is not None)
     return jobs
-
-
-def load_endpoint_caps(sqlite_db, routes):
-    """Look up each route's actual max_completion_tokens (recorded during ZDR
-    discovery) so we never request more than an endpoint can give.
-
-    A request pinned to one endpoint (allow_fallbacks=False) with max_tokens
-    above that endpoint's real completion cap gets rejected outright --
-    "No endpoints found", indistinguishable at a glance from a ZDR block, but
-    a completely different and avoidable problem. Observed live:
-    qwen/qwen-2.5-7b-instruct via together/fp8 (cap 2048) rejected a
-    max_tokens=6000 request every single time, not transiently.
-    """
-    if not sqlite_db:
-        return {}
-    from openrouter_testing import benchmark_db
-
-    con = benchmark_db.connect(sqlite_db)
-    caps = {}
-    try:
-        for _group, model, endpoint in routes:
-            row = con.execute(
-                "SELECT max_completion_tokens FROM zdr_probes WHERE model_id=? AND endpoint=?",
-                (model, endpoint),
-            ).fetchone()
-            if row and row[0]:
-                caps[(model, endpoint)] = row[0]
-    finally:
-        con.close()
-    return caps
-
-
-def effective_max_tokens(default_max_tokens, route_caps, model, endpoint):
-    cap = route_caps.get((model, endpoint))
-    if cap:
-        return min(default_max_tokens, cap)
-    return default_max_tokens
 
 
 def run_job(client, job, max_tokens, semaphores, route_caps=None):
