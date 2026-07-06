@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, load_project_env
-from openrouter_testing.harness.runner import Runner, RunnerConfig
+from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import read_jsonl, write_jsonl  # noqa: F401
 from openrouter_testing.openrouter_client import make_client
 
@@ -223,26 +223,42 @@ def selected_routes(mode):
     return [route for route in provider_bench.ROUTES if route in contaminated]
 
 
-def main():
-    load_project_env()
-    BASE.mkdir(parents=True, exist_ok=True)
-    args = parse_args()
-    client = make_client()
+class RerunBenchmark(Benchmark):
+    """Single-shot serial rerun of length-contaminated routes. There is no
+    resume: load_existing is used only to hand main() the same row list the
+    Runner fills, so the post-run merge (and its interrupt handling) sees the
+    partial rows. write_outputs writes the primary rerun artifacts (no SQLite);
+    main() does the optional merge with the original run afterward."""
 
-    routes = selected_routes(args.mode)
-    print(f"Selected {len(routes)} routes in {args.mode} mode; {len(provider_bench.TASKS)} tasks each.", flush=True)
+    def __init__(self, client, routes, *, existing_rows, concurrency, job_timeout):
+        self.client = client
+        self.routes = routes
+        self.existing_rows = existing_rows
+        self.concurrency = concurrency
+        self.job_timeout = job_timeout
 
-    jobs = [(model_group, model, endpoint, task) for model_group, model, endpoint in routes for task in provider_bench.TASKS]
+    def load_existing(self):
+        return self.existing_rows
 
-    def run_one(job):
+    def build_jobs(self):
+        return [(model_group, model, endpoint, task)
+                for model_group, model, endpoint in self.routes for task in provider_bench.TASKS]
+
+    def run_one(self, job):
         model_group, model, endpoint, task = job
-        return provider_bench.call_route(client, model_group, model, endpoint, task, 1, MAX_TOKENS)
+        return provider_bench.call_route(self.client, model_group, model, endpoint, task, 1, MAX_TOKENS)
 
-    def job_key(job):
+    def job_key(self, job):
         model_group, model, endpoint, task = job
         return (model_group, model, endpoint, task.task_id)
 
-    def make_error_row(job, status_error):
+    def row_key(self, row):
+        return provider_bench.row_key(row)
+
+    def row_cost(self, row):
+        return provider_bench.row_cost(row)
+
+    def error_row(self, job, status_error):
         model_group, model, endpoint, task = job
         return {
             "model_group": model_group,
@@ -254,10 +270,10 @@ def main():
             "rerun_max_tokens": MAX_TOKENS,
         }
 
-    def stamp(row, job):
+    def stamp_row(self, row, job):
         row["rerun_max_tokens"] = MAX_TOKENS
 
-    def progress(job, row, cost, running):
+    def on_progress(self, job, row, cost, running):
         model_group, model, endpoint, task = job
         print(
             f"{model_group}\t{endpoint}\t{task.task_id}\tprovider={row.get('provider_name')}\t"
@@ -267,39 +283,50 @@ def main():
             flush=True,
         )
 
-    rows = []
-    total = 0.0
-    runner = Runner(
-        run_one,
-        job_key=job_key,
-        row_key=provider_bench.row_key,
-        row_cost=provider_bench.row_cost,
-        error_row=make_error_row,
-        stamp_row=stamp,
-        on_progress=progress,
-        config=RunnerConfig(concurrency=args.concurrency, soft_stop_usd=SOFT_STOP_USD, job_timeout_seconds=args.job_timeout_seconds),
+    def runner_config(self):
+        return RunnerConfig(concurrency=self.concurrency, soft_stop_usd=SOFT_STOP_USD,
+                            job_timeout_seconds=self.job_timeout)
+
+    def write_outputs(self, rows, total_cost):
+        raw_path = BASE / f"{OUT_PREFIX}-raw.jsonl"
+        raw_tsv_path = BASE / f"{OUT_PREFIX}-raw.tsv"
+        summary_path = BASE / f"{OUT_PREFIX}-summary.tsv"
+        md_path = BASE / f"{OUT_PREFIX}-summary.md"
+        write_jsonl(raw_path, rows)
+        write_tsv(raw_tsv_path, rows)
+        summary = aggregate(rows)
+        write_summary_tsv(summary_path, summary)
+        write_markdown(md_path, summary, total_cost, title="Provider-Controlled Length-Route Rerun")
+        print(f"\nTotal length-aware rerun measured cost: ${total_cost:.6f}")
+        print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
+
+
+def main():
+    load_project_env()
+    BASE.mkdir(parents=True, exist_ok=True)
+    args = parse_args()
+    client = make_client()
+
+    routes = selected_routes(args.mode)
+    print(f"Selected {len(routes)} routes in {args.mode} mode; {len(provider_bench.TASKS)} tasks each.", flush=True)
+
+    shared_rows = []
+    bench = RerunBenchmark(
+        client, routes,
+        existing_rows=shared_rows,
+        concurrency=args.concurrency,
+        job_timeout=args.job_timeout_seconds,
     )
     try:
-        # existing_rows=rows so the Runner appends in place -- partial results
-        # survive a soft stop or interrupt for the writes below. The Runner
-        # already catches KeyboardInterrupt internally; the except here honors
-        # the AGENTS.md invariant (catch SystemExit alongside KeyboardInterrupt)
-        # for anything raised outside the Runner's own loop.
-        rows, total = runner.run(jobs, existing_rows=rows)
+        # RerunBenchmark.run() writes the primary artifacts in a finally, so a
+        # soft stop or interrupt still flushes them; catching SystemExit /
+        # KeyboardInterrupt here (AGENTS.md) lets the merge below still run on
+        # the partial rows -- shared with the benchmark via existing_rows.
+        bench.run()
     except (KeyboardInterrupt, SystemExit):
         print("\nStopped (soft stop or interrupt); writing partial rerun artifacts.", flush=True)
-
-    raw_path = BASE / f"{OUT_PREFIX}-raw.jsonl"
-    raw_tsv_path = BASE / f"{OUT_PREFIX}-raw.tsv"
-    summary_path = BASE / f"{OUT_PREFIX}-summary.tsv"
-    md_path = BASE / f"{OUT_PREFIX}-summary.md"
-    write_jsonl(raw_path, rows)
-    write_tsv(raw_tsv_path, rows)
-    summary = aggregate(rows)
-    write_summary_tsv(summary_path, summary)
-    write_markdown(md_path, summary, total, title="Provider-Controlled Length-Route Rerun")
-    print(f"\nTotal length-aware rerun measured cost: ${total:.6f}")
-    print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
+    rows = shared_rows
+    total = sum(provider_bench.row_cost(row) for row in rows)
 
     if args.mode == "length-only" and rows:
         original_rows = read_jsonl(BASE / "provider-controlled-raw.jsonl")
