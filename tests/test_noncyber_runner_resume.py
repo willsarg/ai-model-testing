@@ -128,3 +128,83 @@ def test_run_job_semaphore_is_keyed_by_provider_company_not_exact_tag():
         # this would raise a KeyError for one of the two endpoints.
     finally:
         mod.provider_bench.call_route = real_call_route
+
+
+# ---------------------------------------------------------------------------
+# effective_max_tokens / load_endpoint_caps / run_job clamping -- real bug
+# found live: qwen/qwen-2.5-7b-instruct via together/fp8 (real completion cap
+# 2048) rejected every single call requesting max_tokens=6000 with "No
+# endpoints found" -- indistinguishable at a glance from a ZDR block, but a
+# deterministic mismatch between our blanket max_tokens default and this
+# endpoint's real limit, not a flaky provider.
+# ---------------------------------------------------------------------------
+
+
+def test_effective_max_tokens_clamps_to_known_cap():
+    mod = load_module()
+    route_caps = {("some/model", "together/fp8"): 2048}
+
+    assert mod.effective_max_tokens(6000, route_caps, "some/model", "together/fp8") == 2048
+
+
+def test_effective_max_tokens_uses_default_when_cap_unknown():
+    mod = load_module()
+
+    assert mod.effective_max_tokens(6000, {}, "some/model", "together/fp8") == 6000
+
+
+def test_effective_max_tokens_does_not_raise_default_above_requested():
+    """A generous endpoint cap must never *increase* the request beyond what
+    was actually asked for."""
+    mod = load_module()
+    route_caps = {("some/model", "phala"): 32768}
+
+    assert mod.effective_max_tokens(1800, route_caps, "some/model", "phala") == 1800
+
+
+def test_run_job_uses_clamped_max_tokens(monkeypatch):
+    mod = load_module()
+    captured = {}
+
+    def fake_call_route(client, model_group, model, endpoint, task, rep, max_tokens):
+        captured["max_tokens"] = max_tokens
+        return {"finish_reason": "stop"}
+
+    monkeypatch.setattr(mod.provider_bench, "call_route", fake_call_route)
+    semaphores = {"together": __import__("threading").Semaphore(1)}
+    route_caps = {("qwen/qwen-2.5-7b-instruct", "together/fp8"): 2048}
+    job = ("g", "qwen/qwen-2.5-7b-instruct", "together/fp8", FakeTask("t1"))
+
+    mod.run_job(object(), job, 6000, semaphores, route_caps)
+
+    assert captured["max_tokens"] == 2048
+
+
+def test_load_endpoint_caps_reads_from_zdr_probes(tmp_path):
+    mod = load_module()
+    from openrouter_testing import benchmark_db
+
+    db_path = tmp_path / "test.sqlite"
+    con = benchmark_db.connect(str(db_path))
+    benchmark_db.init_db(con)
+    con.execute(
+        "INSERT INTO model_catalog (model_id, publisher, captured_at, raw_json) VALUES (?, ?, ?, ?)",
+        ("qwen/qwen-2.5-7b-instruct", "qwen", "2026-01-01T00:00:00Z", "{}"),
+    )
+    con.execute(
+        "INSERT INTO zdr_probes (model_id, endpoint, status, max_completion_tokens, checked_at) VALUES (?, ?, ?, ?, ?)",
+        ("qwen/qwen-2.5-7b-instruct", "together/fp8", "ok", 2048, "2026-01-01T00:00:00Z"),
+    )
+    con.commit()
+    con.close()
+
+    routes = [("g", "qwen/qwen-2.5-7b-instruct", "together/fp8"), ("g2", "some/other-model", "novita/fp8")]
+    caps = mod.load_endpoint_caps(str(db_path), routes)
+
+    assert caps == {("qwen/qwen-2.5-7b-instruct", "together/fp8"): 2048}
+
+
+def test_load_endpoint_caps_empty_for_no_sqlite_db():
+    mod = load_module()
+
+    assert mod.load_endpoint_caps("", [("g", "m", "e")]) == {}

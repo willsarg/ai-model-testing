@@ -264,10 +264,48 @@ def build_interleaved_jobs(routes, tasks, completed):
     return jobs
 
 
-def run_job(client, job, max_tokens, semaphores):
+def load_endpoint_caps(sqlite_db, routes):
+    """Look up each route's actual max_completion_tokens (recorded during ZDR
+    discovery) so we never request more than an endpoint can give.
+
+    A request pinned to one endpoint (allow_fallbacks=False) with max_tokens
+    above that endpoint's real completion cap gets rejected outright --
+    "No endpoints found", indistinguishable at a glance from a ZDR block, but
+    a completely different and avoidable problem. Observed live:
+    qwen/qwen-2.5-7b-instruct via together/fp8 (cap 2048) rejected a
+    max_tokens=6000 request every single time, not transiently.
+    """
+    if not sqlite_db:
+        return {}
+    from openrouter_testing import benchmark_db
+
+    con = benchmark_db.connect(sqlite_db)
+    caps = {}
+    try:
+        for _group, model, endpoint in routes:
+            row = con.execute(
+                "SELECT max_completion_tokens FROM zdr_probes WHERE model_id=? AND endpoint=?",
+                (model, endpoint),
+            ).fetchone()
+            if row and row[0]:
+                caps[(model, endpoint)] = row[0]
+    finally:
+        con.close()
+    return caps
+
+
+def effective_max_tokens(default_max_tokens, route_caps, model, endpoint):
+    cap = route_caps.get((model, endpoint))
+    if cap:
+        return min(default_max_tokens, cap)
+    return default_max_tokens
+
+
+def run_job(client, job, max_tokens, semaphores, route_caps=None):
     model_group, model, endpoint, task = job
+    effective = effective_max_tokens(max_tokens, route_caps or {}, model, endpoint)
     with semaphores[endpoint.split("/")[0]]:
-        return provider_bench.call_route(client, model_group, model, endpoint, task, 1, max_tokens)
+        return provider_bench.call_route(client, model_group, model, endpoint, task, 1, effective)
 
 
 def import_sqlite(db_path, raw_path):
@@ -318,6 +356,11 @@ def main():
     if not tasks:
         raise SystemExit("No tasks selected")
 
+    route_caps = load_endpoint_caps(args.sqlite_db, routes)
+    for (model, endpoint), cap in route_caps.items():
+        if cap < args.max_tokens:
+            print(f"Clamping max_tokens for {model} via {endpoint}: {args.max_tokens} -> {cap} (endpoint's real completion cap)", flush=True)
+
     raw_path = BASE / f"{args.out_prefix}-raw.jsonl"
     raw_tsv_path = BASE / f"{args.out_prefix}-raw.tsv"
     summary_path = BASE / f"{args.out_prefix}-summary.tsv"
@@ -356,7 +399,7 @@ def main():
         while next_job < len(jobs) and len(futures) < args.concurrency and total < args.soft_stop_usd:
             job = jobs[next_job]
             next_job += 1
-            future = executor.submit(run_job, client, job, args.max_tokens, semaphores)
+            future = executor.submit(run_job, client, job, args.max_tokens, semaphores, route_caps)
             futures[future] = job
 
     try:
