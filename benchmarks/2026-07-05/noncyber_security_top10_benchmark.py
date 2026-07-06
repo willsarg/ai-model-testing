@@ -2,6 +2,7 @@
 import concurrent.futures
 import csv
 import importlib.util
+import itertools
 import json
 import os
 import statistics
@@ -237,9 +238,35 @@ def write_markdown(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def build_interleaved_jobs(routes, tasks, completed):
+    """Interleave round-robin across routes (one task from each route in
+    turn) rather than exhausting one route's whole task list before touching
+    the next. With route-major ordering, N routes that happen to share a
+    provider/quantization tag serialize behind that tag's semaphore *and*
+    occupy the concurrency budget with blocked futures, so routes on
+    completely different endpoints never even get submitted until the
+    earlier routes finish -- observed live: 3 of 5 routes on deepinfra/fp8
+    made a whole batch look like it was running one model at a time, even
+    though 2 other routes on different endpoints could have run in parallel
+    the entire time. Mirrors deepseek_flash_parameter_sweep.py's build_jobs.
+    """
+    per_route_jobs = [
+        [
+            (model_group, model, endpoint, task)
+            for task in tasks
+            if (model_group, model, endpoint, task.task_id) not in completed
+        ]
+        for model_group, model, endpoint in routes
+    ]
+    jobs = []
+    for job_list in itertools.zip_longest(*per_route_jobs):
+        jobs.extend(job for job in job_list if job is not None)
+    return jobs
+
+
 def run_job(client, job, max_tokens, semaphores):
     model_group, model, endpoint, task = job
-    with semaphores[endpoint]:
+    with semaphores[endpoint.split("/")[0]]:
         return provider_bench.call_route(client, model_group, model, endpoint, task, 1, max_tokens)
 
 
@@ -306,12 +333,7 @@ def main():
     if not args.no_resume:
         completed = {row_key(row) for row in rows if is_row_done(row)}
     total = sum(row_cost(row) for row in rows)
-    jobs = [
-        (model_group, model, endpoint, task)
-        for model_group, model, endpoint in routes
-        for task in tasks
-        if (model_group, model, endpoint, task.task_id) not in completed
-    ]
+    jobs = build_interleaved_jobs(routes, tasks, completed)
     print(
         f"Prepared routes={len(routes)} tasks={len(tasks)} existing_rows={len(rows)} "
         f"skipped_existing={len(completed)} existing_cost=${total:.6f} "
@@ -320,8 +342,12 @@ def main():
     )
 
     write_lock = threading.Lock()
-    endpoint_tags = sorted({endpoint for _, _, endpoint in routes})
-    semaphores = {tag: threading.Semaphore(args.per_endpoint_concurrency) for tag in endpoint_tags}
+    # Keyed by provider company (the part before "/"), not the exact
+    # quantization tag: deepinfra/fp4 and deepinfra/bf16 must share one
+    # semaphore, or "respectful concurrency to one provider" doesn't actually
+    # hold when different routes happen to use different quant tags on it.
+    companies = sorted({endpoint.split("/")[0] for _, _, endpoint in routes})
+    semaphores = {company: threading.Semaphore(args.per_endpoint_concurrency) for company in companies}
     next_job = 0
     futures = {}
 
