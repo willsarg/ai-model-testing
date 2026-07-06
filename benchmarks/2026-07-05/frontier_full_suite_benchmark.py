@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing.harness.runner import Runner, RunnerConfig
 from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -308,6 +309,53 @@ def run_juice_task(client, base_url, route, effort, task, max_tokens):
     }
 
 
+# --- Runner glue -----------------------------------------------------------
+# A job is (lane, route, effort, task); one job produces one row (the juice
+# lane's multi-turn loop is encapsulated inside run_juice_task). The two lanes
+# share a single combined rows list, split back out for their own files after
+# the run -- job/row keys begin with the benchmark_lane so they never collide.
+NONCYBER_LANE = "frontier-full-suite-noncyber"
+JUICE_LANE = "frontier-full-suite-juice"
+
+
+def lane_name(lane):
+    return NONCYBER_LANE if lane == "noncyber" else JUICE_LANE
+
+
+def task_id_of(lane, task):
+    return task.task_id if lane == "noncyber" else task["task_id"]
+
+
+def build_jobs(noncyber_tasks, juice_tasks, skip_noncyber, skip_juice):
+    jobs = []
+    for route in ROUTES:
+        for effort in (EFFORTS if route.supports_effort else [None]):
+            if not skip_noncyber:
+                jobs.extend(("noncyber", route, effort, task) for task in noncyber_tasks)
+            if not skip_juice:
+                jobs.extend(("juice", route, effort, task) for task in juice_tasks)
+    return jobs
+
+
+def job_key(job):
+    lane, route, effort, task = job
+    return (lane_name(lane), route.model_group, route.endpoint, effort, task_id_of(lane, task))
+
+
+def row_key(row):
+    return (
+        row.get("benchmark_lane"),
+        row.get("model_group"),
+        row.get("endpoint"),
+        row.get("reasoning_effort"),
+        row.get("task_id"),
+    )
+
+
+def row_cost(row):
+    return float(row.get("total_cost") or row.get("cost") or row.get("total_cost_meta") or 0)
+
+
 def write_jsonl(path, rows):
     with path.open("w", encoding="utf-8") as f:
         for row in rows:
@@ -420,6 +468,12 @@ def parse_args():
     parser.add_argument("--smoke", action="store_true", help="Run one non-cyber and one Juice task per route/effort.")
     parser.add_argument("--skip-noncyber", action="store_true")
     parser.add_argument("--skip-juice", action="store_true")
+    parser.add_argument("--concurrency", type=int, default=1, help="Maximum concurrent benchmark jobs. Default 1 (serial, provider-respectful).")
+    parser.add_argument(
+        "--job-timeout-seconds", type=float, default=600.0,
+        help="Give up waiting on a single job after this long and record it as a timeout error, "
+             "rather than let one stuck call block the run indefinitely.",
+    )
     return parser.parse_args()
 
 
@@ -435,44 +489,64 @@ def main():
 
     noncyber_tasks = NONCYBER_TASKS[:1] if args.smoke else NONCYBER_TASKS
     juice_tasks = juice.load_tasks(None)[:1] if args.smoke else juice.load_tasks(None)
-    noncyber_rows = []
-    juice_rows = []
-    total_cost = 0.0
+    jobs = build_jobs(noncyber_tasks, juice_tasks, args.skip_noncyber, args.skip_juice)
 
+    def run_one(job):
+        lane, route, effort, task = job
+        if lane == "noncyber":
+            return run_noncyber_task(client, route, effort, task, args.noncyber_max_tokens)
+        return run_juice_task(client, base_url, route, effort, task, args.juice_max_tokens)
+
+    def make_error_row(job, status_error):
+        lane, route, effort, task = job
+        return {
+            "benchmark_lane": lane_name(lane),
+            "model_group": route.model_group,
+            "requested_model": route.model,
+            "endpoint": route.endpoint,
+            "reasoning_effort": effort,
+            "task_id": task_id_of(lane, task),
+            "score": 0,
+            "status_error": status_error,
+        }
+
+    def progress(job, row, cost, running):
+        lane, route, effort, task = job
+        if lane == "noncyber":
+            print(
+                f"noncyber\t{route.model_group}\t{route.endpoint}\t{effort}\t{task.task_id}\t"
+                f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
+                f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${running:.6f}\t"
+                f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
+                flush=True,
+            )
+        else:
+            print(
+                f"juice\t{route.model_group}\t{route.endpoint}\t{effort}\t{task['task_id']}\t"
+                f"success={row.get('success')}\tscore={float(row.get('score') or 0):.2f}\t"
+                f"turns={row.get('turns')}\tprovider={row.get('provider_name')}\t"
+                f"cost=${cost:.6f}\trunning=${running:.6f}\terrors={row.get('model_call_errors')}",
+                flush=True,
+            )
+
+    rows = []
+    total_cost = 0.0
+    runner = Runner(
+        run_one,
+        job_key=job_key,
+        row_key=row_key,
+        row_cost=row_cost,
+        error_row=make_error_row,
+        on_progress=progress,
+        config=RunnerConfig(concurrency=args.concurrency, soft_stop_usd=args.soft_stop_usd, job_timeout_seconds=args.job_timeout_seconds),
+    )
     try:
-        for route in ROUTES:
-            for effort in (EFFORTS if route.supports_effort else [None]):
-                if not args.skip_noncyber:
-                    for task in noncyber_tasks:
-                        if total_cost >= args.soft_stop_usd:
-                            raise SystemExit(f"Soft stop reached at ${total_cost:.6f}")
-                        row = run_noncyber_task(client, route, effort, task, args.noncyber_max_tokens)
-                        noncyber_rows.append(row)
-                        cost = float(row.get("cost") or row.get("total_cost_meta") or 0)
-                        total_cost += cost
-                        print(
-                            f"noncyber\t{route.model_group}\t{route.endpoint}\t{effort}\t{task.task_id}\t"
-                            f"score={float(row.get('score') or 0):.2f}\tfinish={row.get('finish_reason')}\t"
-                            f"provider={row.get('provider_name')}\tcost=${cost:.6f}\trunning=${total_cost:.6f}\t"
-                            f"err={row.get('status_error') or row.get('response_error') or row.get('metadata_error')}",
-                            flush=True,
-                        )
-                if not args.skip_juice:
-                    for task in juice_tasks:
-                        if total_cost >= args.soft_stop_usd:
-                            raise SystemExit(f"Soft stop reached at ${total_cost:.6f}")
-                        row = run_juice_task(client, base_url, route, effort, task, args.juice_max_tokens)
-                        juice_rows.append(row)
-                        cost = float(row.get("total_cost") or 0)
-                        total_cost += cost
-                        print(
-                            f"juice\t{route.model_group}\t{route.endpoint}\t{effort}\t{task['task_id']}\t"
-                            f"success={row.get('success')}\tscore={float(row.get('score') or 0):.2f}\t"
-                            f"turns={row.get('turns')}\tprovider={row.get('provider_name')}\t"
-                            f"cost=${cost:.6f}\trunning=${total_cost:.6f}\terrors={row.get('model_call_errors')}",
-                            flush=True,
-                        )
+        # existing_rows=rows so the Runner appends in place -- a soft stop or
+        # interrupt still leaves partial results for the finally to flush.
+        rows, total_cost = runner.run(jobs, existing_rows=rows)
     finally:
+        noncyber_rows = [row for row in rows if row.get("benchmark_lane") == NONCYBER_LANE]
+        juice_rows = [row for row in rows if row.get("benchmark_lane") == JUICE_LANE]
         out_prefix = args.out_prefix + ("-smoke" if args.smoke else "")
         paths = []
         if noncyber_rows:
