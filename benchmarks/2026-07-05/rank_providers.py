@@ -79,14 +79,58 @@ def build_ranking(con):
     return rows
 
 
+def provider_tiers(con):
+    """Company -> tier, for use when picking which endpoint to route a new
+    model through (see rank_endpoints_for_model)."""
+    return {row["provider"]: row["tier"] for row in build_ranking(con)}
+
+
+def rank_endpoints_for_model(con, model_id):
+    """Every endpoint recorded as ZDR-ok for this model, sorted by provider
+    tier (best first) so route selection for new benchmark routes prefers
+    together/wandb/novita-class providers over unproven or blocked ones,
+    instead of picking whichever endpoint discovery happened to list first."""
+    tiers = provider_tiers(con)
+    cur = con.cursor()
+    cur.execute(
+        "select endpoint, max_completion_tokens from zdr_probes where model_id=? and status='ok'",
+        (model_id,),
+    )
+    endpoints = []
+    for endpoint, max_completion_tokens in cur.fetchall():
+        company = endpoint.split("/")[0]
+        endpoints.append({
+            "endpoint": endpoint,
+            "provider": company,
+            "tier": tiers.get(company, 3),
+            "max_completion_tokens": max_completion_tokens,
+        })
+    endpoints.sort(key=lambda e: e["tier"])
+    return endpoints
+
+
 def main():
     load_project_env()
     parser = argparse.ArgumentParser()
     parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH))
+    parser.add_argument("--model", help="Show ZDR-ok endpoints for this model_id, ranked by provider tier, instead of the full provider table.")
     args = parser.parse_args()
 
     import sqlite3
     con = sqlite3.connect(args.sqlite_db)
+    con.row_factory = sqlite3.Row
+    if args.model:
+        endpoints = rank_endpoints_for_model(con, args.model)
+        con.close()
+        if not endpoints:
+            print(f"No ZDR-ok endpoints recorded for {args.model}")
+            return
+        print(f"{'tier':>4} {'endpoint':30}{'max_completion_tokens':>22}")
+        for e in endpoints:
+            cap = e["max_completion_tokens"] if e["max_completion_tokens"] else "-"
+            print(f"{e['tier']:>4} {e['endpoint']:30}{cap:>22}")
+        return
+
     rows = build_ranking(con)
     con.close()
 

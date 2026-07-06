@@ -69,7 +69,7 @@ def test_tier_4_only_when_probes_exist_and_all_failed(mod):
 def _seed_db():
     con = sqlite3.connect(":memory:")
     con.execute("CREATE TABLE results (endpoint TEXT, status_error TEXT, throughput_tps REAL, generation_time_ms REAL)")
-    con.execute("CREATE TABLE zdr_probes (endpoint TEXT, status TEXT)")
+    con.execute("CREATE TABLE zdr_probes (model_id TEXT, endpoint TEXT, status TEXT, max_completion_tokens INTEGER)")
     rows = [
         ("good/fp8", None, 100.0, 1000.0),
         ("good/fp8", None, 110.0, 900.0),
@@ -108,3 +108,68 @@ def test_build_ranking_sorts_best_tier_first(mod):
 
     assert rows[0]["provider"] == "good"
     assert rows[-1]["provider"] == "bad"
+
+
+# ---------------------------------------------------------------------------
+# rank_endpoints_for_model -- picks which endpoint to route a NEW benchmark
+# route through: prefer the best-tier provider instead of whichever endpoint
+# ZDR discovery happened to list first.
+# ---------------------------------------------------------------------------
+
+
+def _seed_db_with_model_endpoints():
+    con = _seed_db()
+    # Give "good" enough real call volume to actually earn tier 0 (>=30
+    # calls, <=2% errors), so it's a meaningfully better choice than
+    # "shaky" (no prior call/probe data at all -- unproven, tier 3).
+    con.executemany(
+        "INSERT INTO results (endpoint, status_error, throughput_tps, generation_time_ms) VALUES (?, ?, ?, ?)",
+        [("good/fp8", None, 100.0, 1000.0)] * 30,
+    )
+    # "some/model" has ZDR-ok endpoints on both companies, inserted in an
+    # order that would put "shaky" first if we weren't sorting by tier.
+    con.execute(
+        "INSERT INTO zdr_probes (model_id, endpoint, status, max_completion_tokens) VALUES (?, ?, ?, ?)",
+        ("some/model", "shaky/fp8", "ok", 2048),
+    )
+    con.execute(
+        "INSERT INTO zdr_probes (model_id, endpoint, status, max_completion_tokens) VALUES (?, ?, ?, ?)",
+        ("some/model", "good/bf16", "ok", 8192),
+    )
+    con.commit()
+    return con
+
+
+def test_rank_endpoints_for_model_prefers_better_tier(mod):
+    con = _seed_db_with_model_endpoints()
+
+    endpoints = mod.rank_endpoints_for_model(con, "some/model")
+
+    assert endpoints[0]["endpoint"] == "good/bf16"
+    assert endpoints[0]["tier"] < endpoints[-1]["tier"]
+
+
+def test_rank_endpoints_for_model_excludes_non_ok_status(mod):
+    con = _seed_db()
+    con.execute(
+        "INSERT INTO zdr_probes (model_id, endpoint, status) VALUES (?, ?, ?)",
+        ("some/model", "good/fp8", "blocked"),
+    )
+    con.commit()
+
+    endpoints = mod.rank_endpoints_for_model(con, "some/model")
+
+    assert endpoints == []
+
+
+def test_rank_endpoints_for_model_unknown_provider_defaults_to_tier_3(mod):
+    con = _seed_db()
+    con.execute(
+        "INSERT INTO zdr_probes (model_id, endpoint, status) VALUES (?, ?, ?)",
+        ("some/model", "mystery-co/fp8", "ok"),
+    )
+    con.commit()
+
+    endpoints = mod.rank_endpoints_for_model(con, "some/model")
+
+    assert endpoints[0]["tier"] == 3
