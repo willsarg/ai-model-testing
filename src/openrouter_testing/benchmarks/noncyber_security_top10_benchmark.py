@@ -454,7 +454,7 @@ class NoncyberBenchmark(Benchmark):
         print(f"Total measured cost: ${total_cost:.6f}")
 
 
-def main():
+def main():  # pragma: no cover - CLI entry: needs OpenRouter (+ Juice Shop for the juice lane)
     load_project_env()
     BASE.mkdir(parents=True, exist_ok=True)
     parser = argparse.ArgumentParser()

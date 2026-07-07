@@ -205,3 +205,54 @@ def test_call_route_sends_explicit_reasoning_budget(mod, monkeypatch):
 
     _, kwargs = send_chat_mock.call_args
     assert kwargs["reasoning"] == {"max_tokens": mod.reasoning_budget(4096)}
+
+
+# --- route_matched normalization + module helpers ---------------------------
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.mark.parametrize("endpoint,provider,expected", [
+    ("novita/fp8", "Novita", True),
+    ("wandb/bf16", "Some Other", False),
+    ("google-vertex/x", "Google", True),
+    ("atlas-cloud/fp4", "AtlasCloud", True),
+    ("z-ai/x", "Z.AI", True),
+])
+def test_call_route_route_matched(mod, monkeypatch, endpoint, provider, expected):
+    ok = {"id": "g1", "model": "m",
+          "choices": [{"finish_reason": "stop", "message": {"content": "answer"}}],
+          "usage": _usage(10, 2)}
+    monkeypatch.setattr(mod, "send_chat", MagicMock(return_value=(ok, 5.0, None)))
+    monkeypatch.setattr(mod, "fetch_generation", lambda client, gid: {"provider_name": provider})
+    row = mod.call_route(MagicMock(), "g", "m", endpoint, FakeTask(), 1, 1800)
+    assert row["route_matched"] is expected
+
+
+def test_parse_route_row_key_and_aggregate(mod):
+    assert mod.parse_route("g:m:novita/fp8") == ("g", "m", "novita/fp8")
+    with _pytest.raises(_pytest.importorskip("argparse").ArgumentTypeError):
+        mod.parse_route("bad")
+    assert mod.row_key({"model_group": "g", "requested_model": "m", "endpoint": "e", "task_id": "t"}) == ("g", "m", "e", "t")
+    rows = [{
+        "model_group": "g", "requested_model": "m", "endpoint": "e", "task_id": "t",
+        "category": "c", "score": 1.0, "output_text": "answer",
+        "cost": 0.001, "latency_ms": 1200, "generation_time_ms": 2000,
+        "native_tokens_completion": 100, "completion_tokens": 100,
+        "finish_reason": "stop", "route_matched": True, "status_error": None,
+    }]
+    summary = mod.aggregate(rows)
+    assert summary and summary[0]["calls"] == 1
+    assert summary[0]["p50_latency_ms"] == 1200 and summary[0]["p50_throughput_tps"] == 50.0
+
+
+def test_benchmark_row_key_delegates_to_module(mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "BASE", tmp_path)
+    bench = mod.NoncyberBenchmark(
+        client=object(), routes=[("g", "m", "novita/fp8")], tasks=[], route_caps={},
+        existing_rows=[], completed=set(), out_prefix="nc-test", benchmark_lane="l",
+        title="t", max_tokens=1000, soft_stop=1.0, concurrency=1, per_endpoint=1,
+        job_timeout=5.0, sqlite_db="",
+    )
+    row = {"model_group": "g", "requested_model": "m", "endpoint": "novita/fp8", "task_id": "t1"}
+    assert bench.row_key(row) == ("g", "m", "novita/fp8", "t1")
