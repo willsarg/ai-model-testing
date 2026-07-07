@@ -35,6 +35,7 @@ from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_proje
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
 from openrouter_testing.harness.model_call import speed_summary
+from openrouter_testing.harness.mp_timeout import run_with_timeout as mp_run_with_timeout
 from openrouter_testing.openrouter_client import chat_text, is_retry_worthy, make_client, send_chat
 
 # LiveBench scorers -- NON-CODING ONLY. Importing coding.utils would pull in the
@@ -104,36 +105,13 @@ def _openrouter_latex_equiv(x1, x2):
 _amps_utils.is_equiv_llm = _openrouter_latex_equiv
 
 
-def _threaded_run_with_timeout(func, args=(), timeout=8):
-    """Thread-based replacement for AMPS_Hard's ``run_with_timeout``. The upstream
-    version launches a ``multiprocessing.Process`` whose target is a local closure,
-    which can't be pickled under macOS's default 'spawn' start method -- so its
-    sympy equivalence check raised on every call and silently deflated AMPS_Hard
-    scores. A thread can't be hard-killed, so a genuinely hung sympy call leaks an
-    abandoned daemon thread (the same pragmatic tradeoff the Runner makes for a
-    stuck job), but the common case now returns correctly. Forking instead would
-    risk a fork-after-threads deadlock, since scoring runs inside worker threads."""
-    import queue as _queue
-    result_q = _queue.Queue()
-
-    def worker():
-        try:
-            result_q.put((True, func(*args)))
-        except Exception as exc:  # noqa: BLE001 - surfaced to the caller below
-            result_q.put((False, exc))
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    thread.join(timeout)
-    if thread.is_alive():
-        raise TimeoutError("Operation timed out")
-    ok, value = result_q.get()
-    if ok:
-        return value
-    raise value
-
-
-_amps_utils.run_with_timeout = _threaded_run_with_timeout
+# AMPS_Hard's own run_with_timeout wraps sympy.simplify in a local-closure
+# multiprocessing.Process target that can't be pickled under macOS's default
+# 'spawn' start method, so it raised on every call and silently deflated scores.
+# Route it through the shared spawn-safe, KILLABLE subprocess version instead:
+# a thread-based replacement can't kill a hung sympy call, so it leaks a daemon
+# thread that spins a core and starves the GIL (see harness/mp_timeout.py).
+_amps_utils.run_with_timeout = mp_run_with_timeout
 
 
 def strip_think(text):

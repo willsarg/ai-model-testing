@@ -63,6 +63,17 @@ def test_main_disabled_category_guard():
     assert lb.DISABLED_CATEGORIES == {"coding"}
 
 
+def test_amps_timeout_is_wired_to_killable_subprocess():
+    # AMPS_Hard's sympy equivalence check must run through the spawn-safe,
+    # KILLABLE subprocess timeout. A thread-based timeout can't stop a hung
+    # sympy.simplify, so it leaks a daemon thread that spins a core and starves
+    # the GIL (observed: a 0.9s SQLite import stretched to 17 minutes). Guard the
+    # wiring so nobody reintroduces the thread version.
+    import livebench.process_results.math.AMPS_Hard.utils as amps
+    from openrouter_testing.harness.mp_timeout import run_with_timeout
+    assert amps.run_with_timeout is run_with_timeout
+
+
 # --- scoring reuses LiveBench's own functions faithfully ----------------------
 
 def test_web_of_lies_perfect_and_wrong():
