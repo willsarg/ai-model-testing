@@ -110,13 +110,13 @@ def test_run_job_semaphore_is_keyed_by_provider_company_not_exact_tag():
     class FakeClient:
         pass
 
-    real_call_route = mod.provider_bench.call_route
+    real_call_route = mod.call_route
 
     def fake_call_route(client, model_group, model, endpoint, task, rep, max_tokens):
         calls.append(endpoint)
         return {"finish_reason": "stop"}
 
-    mod.provider_bench.call_route = fake_call_route
+    mod.call_route = fake_call_route
     try:
         job_a = ("g", "model-a", "deepinfra/fp4", FakeTask("t1"))
         job_b = ("g", "model-b", "deepinfra/bf16", FakeTask("t1"))
@@ -127,7 +127,7 @@ def test_run_job_semaphore_is_keyed_by_provider_company_not_exact_tag():
         # "deepinfra") -- if run_job tried to key by the exact tag instead,
         # this would raise a KeyError for one of the two endpoints.
     finally:
-        mod.provider_bench.call_route = real_call_route
+        mod.call_route = real_call_route
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +170,7 @@ def test_run_job_uses_clamped_max_tokens(monkeypatch):
         captured["max_tokens"] = max_tokens
         return {"finish_reason": "stop"}
 
-    monkeypatch.setattr(mod.provider_bench, "call_route", fake_call_route)
+    monkeypatch.setattr(mod, "call_route", fake_call_route)
     semaphores = {"together": __import__("threading").Semaphore(1)}
     route_caps = {("qwen/qwen-2.5-7b-instruct", "together/fp8"): 2048}
     job = ("g", "qwen/qwen-2.5-7b-instruct", "together/fp8", FakeTask("t1"))

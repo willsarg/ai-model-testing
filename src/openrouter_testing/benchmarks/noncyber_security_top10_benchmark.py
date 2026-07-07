@@ -11,10 +11,10 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing import scoring
-from openrouter_testing.openrouter_client import is_retry_worthy, make_client
+from openrouter_testing.openrouter_client import chat_text, fetch_generation, is_retry_worthy, make_client, send_chat
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
-from openrouter_testing.harness.model_call import speed_summary
+from openrouter_testing.harness.model_call import meta_native_fields, speed_summary
 
 # Endpoint-cap helpers now live in the package so every harness clamps the same
 # way; re-exported here for back-compat (callers/tests reach these as module
@@ -22,7 +22,131 @@ from openrouter_testing.harness.model_call import speed_summary
 from openrouter_testing.catalog import effective_max_tokens, load_endpoint_caps  # noqa: F401
 
 BASE = ARTIFACTS_DIR / "2026-07-05"
-from openrouter_testing.benchmarks import provider_controlled_benchmark as provider_bench
+
+RESERVED_FOR_ANSWER_TOKENS = 1500
+MIN_REASONING_TOKENS = 256
+
+
+def reasoning_budget(max_tokens):
+    """Cap the reasoning phase to a fixed budget, reserving guaranteed room for
+    the visible answer. OpenRouter sizes reasoning as a ratio of max_tokens by
+    default, so raising max_tokens alone doesn't guarantee answer headroom -- it
+    just raises the reasoning budget proportionally (observed live: reasoning
+    tokens scaled 1900->2920->5280 as max_tokens rose 1800->3200->6000)."""
+    return max(MIN_REASONING_TOKENS, max_tokens - RESERVED_FOR_ANSWER_TOKENS)
+
+
+def _is_degenerate_reasoning_loop(err, text, data):
+    """True if the call burned its whole budget on reasoning with no visible
+    answer -- a degenerate greedy-decoding repetition loop, not a case that just
+    needed more room (observed live with qwen/qwen3.5-35b-a3b)."""
+    if err or text:
+        return False
+    choice = (data.get("choices") or [{}])[0]
+    if choice.get("finish_reason") != "length":
+        return False
+    usage = data.get("usage") or {}
+    completion_tokens = usage.get("completion_tokens") or 0
+    reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+    return bool(completion_tokens) and reasoning_tokens / completion_tokens >= 0.8
+
+
+def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
+    """Single-shot scored call with greedy-repetition-loop recovery. Inlined from
+    the retired provider_controlled harness; noncyber is its only consumer."""
+    provider_preferences = {"order": [endpoint], "allow_fallbacks": False, "zdr": True}
+    request_params = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "provider": provider_preferences,
+        "reasoning": {"max_tokens": reasoning_budget(max_tokens)},
+    }
+    data, elapsed, err = send_chat(
+        client,
+        model=request_params["model"],
+        messages=[{"role": "user", "content": task.prompt}],
+        max_tokens=request_params["max_tokens"],
+        temperature=request_params["temperature"],
+        provider=request_params["provider"],
+        reasoning=request_params["reasoning"],
+    )
+    text = chat_text(data)
+    repetition_penalty_retry = False
+    if _is_degenerate_reasoning_loop(err, text, data):
+        # A small repetition_penalty reliably breaks the loop (verified live: 1.1
+        # works, 1.05 doesn't) without changing temperature=0 for the vast
+        # majority of calls that never hit this pathology. The retry drops the
+        # explicit reasoning cap -- capping it changes the decoding path enough
+        # that repetition_penalty=1.1 no longer reliably breaks the loop.
+        retry_params = {k: v for k, v in request_params.items() if k != "reasoning"}
+        retry_params["repetition_penalty"] = 1.1
+        retry_data, retry_elapsed, retry_err = send_chat(
+            client,
+            model=retry_params["model"],
+            messages=[{"role": "user", "content": task.prompt}],
+            max_tokens=retry_params["max_tokens"],
+            temperature=retry_params["temperature"],
+            provider=retry_params["provider"],
+            repetition_penalty=retry_params["repetition_penalty"],
+        )
+        retry_text = chat_text(retry_data)
+        if not retry_err and retry_text:
+            data, elapsed, err, text = retry_data, elapsed + retry_elapsed, retry_err, retry_text
+            request_params = retry_params
+            repetition_penalty_retry = True
+
+    generation_id = data.get("id")
+    usage = data.get("usage") or {}
+    prompt_details = usage.get("prompt_tokens_details") or {}
+    completion_details = usage.get("completion_tokens_details") or {}
+    choice = (data.get("choices") or [{}])[0]
+    score = scoring.check_score(text, task.checks) if text and not err else {
+        "checks_passed": 0,
+        "checks_total": len(task.checks),
+        "score": 0,
+        "failed_checks": list(task.checks),
+    }
+    meta = fetch_generation(client, generation_id)
+    provider_name = meta.get("provider_name")
+    route_matched = False
+    if provider_name:
+        normalized = endpoint.split("/")[0].replace("-", "").lower()
+        provider_norm = provider_name.replace(" ", "").replace("-", "").lower()
+        route_matched = normalized in provider_norm or provider_norm in normalized
+        if endpoint.startswith("google-vertex"):
+            route_matched = provider_name == "Google"
+        if endpoint.startswith("atlas-cloud"):
+            route_matched = provider_name == "AtlasCloud"
+        if endpoint.startswith("z-ai"):
+            route_matched = provider_name == "Z.AI"
+    return {
+        "model_group": model_group,
+        "requested_model": model,
+        "endpoint": endpoint,
+        "request_params": request_params,
+        "provider_preferences": provider_preferences,
+        "repetition_penalty_retry": repetition_penalty_retry,
+        "task_id": task.task_id,
+        "category": task.category,
+        "repetition": rep,
+        "generation_id": generation_id,
+        "response_model": data.get("model"),
+        "status_error": err,
+        "response_error": data.get("error"),
+        "client_elapsed_sec": elapsed,
+        "output_text": text,
+        "prompt_tokens": usage.get("prompt_tokens") or 0,
+        "completion_tokens": usage.get("completion_tokens") or 0,
+        "cached_tokens": prompt_details.get("cached_tokens") or 0,
+        "reasoning_tokens": completion_details.get("reasoning_tokens") or 0,
+        "cost": usage.get("cost") or 0,
+        "provider_name": provider_name,
+        "route_matched": route_matched,
+        "finish_reason": meta.get("finish_reason") or choice.get("finish_reason"),
+        **meta_native_fields(meta),
+        **score,
+    }
 
 
 ROUTES = [
@@ -229,7 +353,7 @@ def run_job(client, job, max_tokens, semaphores, route_caps=None):
     model_group, model, endpoint, task = job
     effective = effective_max_tokens(max_tokens, route_caps or {}, model, endpoint)
     with semaphores[endpoint.split("/")[0]]:
-        return provider_bench.call_route(client, model_group, model, endpoint, task, 1, effective)
+        return call_route(client, model_group, model, endpoint, task, 1, effective)
 
 
 

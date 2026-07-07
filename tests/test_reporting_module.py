@@ -73,9 +73,6 @@ def test_read_tolerates_malformed_interior_line(tmp_path):
 
 @pytest.mark.parametrize("name", [
     "noncyber_security_top10_benchmark",
-    "deepseek_flash_parameter_sweep",
-    "provider_controlled_benchmark",
-    "frontier_full_suite_benchmark",
     "juice_shop_security_benchmark",
 ])
 def test_harness_reexports_write_jsonl(name):
@@ -85,7 +82,6 @@ def test_harness_reexports_write_jsonl(name):
 
 @pytest.mark.parametrize("name", [
     "noncyber_security_top10_benchmark",
-    "deepseek_flash_parameter_sweep",
 ])
 def test_harness_reexports_read_jsonl(name):
     module = _load(name)
@@ -94,10 +90,7 @@ def test_harness_reexports_read_jsonl(name):
 
 @pytest.mark.parametrize("name", [
     "noncyber_security_top10_benchmark",
-    "deepseek_flash_parameter_sweep",
-    "frontier_full_suite_benchmark",
     "juice_shop_security_benchmark",
-    "provider_controlled_benchmark",
 ])
 def test_harness_reexports_import_sqlite(name):
     module = _load(name)
@@ -165,9 +158,6 @@ def test_write_tsv_empty_is_noop(tmp_path):
 
 @pytest.mark.parametrize("name", [
     "noncyber_security_top10_benchmark",
-    "deepseek_flash_parameter_sweep",
-    "provider_controlled_benchmark",
-    "frontier_full_suite_benchmark",
     "juice_shop_security_benchmark",
 ])
 def test_harness_reexports_write_tsv(name):

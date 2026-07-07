@@ -13,7 +13,14 @@ from openrouter_testing.harness.reporting import read_jsonl, write_jsonl, write_
 from openrouter_testing.openrouter_client import make_client
 
 BASE = ARTIFACTS_DIR / "2026-07-05"
-from openrouter_testing.benchmarks import provider_controlled_benchmark as provider_bench
+
+# provider_controlled_benchmark was retired to archive/ alongside this one-shot;
+# load it from the sibling file (archive/ is not an importable package).
+_spec = importlib.util.spec_from_file_location(
+    "provider_controlled_benchmark", Path(__file__).with_name("provider_controlled_benchmark.py")
+)
+provider_bench = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(provider_bench)
 
 
 OUT_PREFIX = "provider-controlled-length-rerun"
