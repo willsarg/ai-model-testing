@@ -37,6 +37,7 @@ from livebench.process_results.data_analysis.consecutive_events.utils import con
 from livebench.process_results.math.math_competitions.utils import mathcontest_process_results, aime_process_results
 from livebench.process_results.math.olympiad.utils import proof_rearrangement_process_results
 from livebench.process_results.math.AMPS_Hard.utils import amps_hard_process_results
+import livebench.process_results.math.AMPS_Hard.utils as _amps_utils
 from livebench.process_results.math.integrals_with_game.utils import integrals_with_game_process_results
 from livebench.process_results.reasoning.web_of_lies_v2.utils import web_of_lies_process_results
 from livebench.process_results.reasoning.web_of_lies_v3.utils import web_of_lies_v3_process_results
@@ -57,6 +58,41 @@ LANE_PREFIX = "livebench"
 # Categories that require Docker / a code-execution sandbox. Unsupported here.
 DISABLED_CATEGORIES = {"coding"}
 THINK_TAG = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+# LiveBench's AMPS_Hard math scorer falls back to an LLM (a direct OpenAI call)
+# to judge LaTeX equivalence when its sympy check is inconclusive. That is the
+# ONLY code path in the categories we score that would reach a service other
+# than OpenRouter + HuggingFace. We monkeypatch that fallback to route through
+# openrouter_client instead, so math scoring makes no call outside OpenRouter
+# (and honors the repo rule that every OpenRouter call goes through that client).
+AMPS_TIEBREAK_MODEL = "openai/gpt-5-mini"
+_tiebreak_client = None
+
+
+def _openrouter_latex_equiv(x1, x2):
+    """OpenRouter-routed replacement for AMPS_Hard's ``is_equiv_llm``. Mirrors
+    LiveBench's own prompt and "starts with yes" parse. A failed call raises so a
+    broken tie-breaker is recorded as an eval_error rather than a silent wrong
+    answer -- matching the upstream author's stated intent."""
+    global _tiebreak_client
+    if _tiebreak_client is None:
+        _tiebreak_client = make_client()
+    prompt = (
+        "Are these latex expressions equivalent or negatives of each other. "
+        f'Reply yes or no: \n "{x1}" and "{x2}"'
+    )
+    data, _elapsed, err = send_chat(
+        _tiebreak_client, model=AMPS_TIEBREAK_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0, max_tokens=1024,
+    )
+    if err:
+        raise RuntimeError(f"OpenRouter LaTeX tie-breaker failed: {err}")
+    return strip_think(chat_text(data)).strip().lower().startswith("yes")
+
+
+# Installed at import so any AMPS_Hard scoring uses the OpenRouter-routed version.
+_amps_utils.is_equiv_llm = _openrouter_latex_equiv
 
 
 def strip_think(text):
@@ -391,6 +427,9 @@ def parse_args():
     parser.add_argument("--release", action="append", help="Only include questions from this livebench_release_date. Repeat.")
     parser.add_argument("--max-per-task", type=int, help="Cap questions per LiveBench task (for smokes).")
     parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--amps-tiebreak-model", default=AMPS_TIEBREAK_MODEL,
+                        help="OpenRouter model for AMPS_Hard's LaTeX-equivalence tie-breaker (math only). "
+                             "Routes through openrouter_client, not a direct OpenAI call.")
     parser.add_argument("--soft-stop-usd", type=float, default=2.0)
     parser.add_argument("--out-prefix", default="livebench")
     parser.add_argument("--sqlite-db", default=str(DEFAULT_DB_PATH), help="SQLite benchmark corpus path.")
@@ -403,9 +442,11 @@ def parse_args():
 
 
 def main():
+    global AMPS_TIEBREAK_MODEL
     load_project_env()
     BASE.mkdir(parents=True, exist_ok=True)
     args = parse_args()
+    AMPS_TIEBREAK_MODEL = args.amps_tiebreak_model
     if not args.out_prefix.startswith(LANE_PREFIX):
         raise SystemExit(f"--out-prefix must start with '{LANE_PREFIX}' so SQLite lane classification works.")
     routes = args.route
