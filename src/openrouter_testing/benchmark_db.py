@@ -38,6 +38,7 @@ KNOWN_ARTIFACT_PREFIXES = (
     "provider-controlled",
     "frontier-full-suite",
     "deepseek-flash-param",
+    "livebench",
     "raw-results",
 )
 
@@ -375,6 +376,8 @@ def infer_experiment_name(path: Path, row: dict[str, Any] | None = None) -> str:
         return "noncyber-security-top10"
     if name.startswith("provider-controlled"):
         return "provider-controlled"
+    if name.startswith("livebench"):
+        return "livebench"
     if name == "raw-results.jsonl":
         return "initial-openrouter-benchmark"
     lane = (row or {}).get("benchmark_lane")
@@ -398,6 +401,9 @@ def infer_benchmark_lane(path: Path, row: dict[str, Any]) -> str:
         return "juice-shop-security"
     if name.startswith("provider-controlled"):
         return "provider-controlled"
+    if name.startswith("livebench"):
+        # per-row lane (livebench-reasoning, livebench-math, ...) stamped by the harness
+        return str(row.get("benchmark_lane") or "livebench")
     if row.get("benchmark_lane"):
         return str(row["benchmark_lane"])
     _warn_unclassified("benchmark lane", path)
@@ -414,6 +420,8 @@ def infer_harness_name(path: Path) -> str:
         return "noncyber_security_top10_benchmark.py"
     if name.startswith("noncyber-security-top10"):
         return "noncyber_security_top10_benchmark.py"
+    if name.startswith("livebench"):
+        return "livebench_benchmark.py"
     return "unknown"
 
 
