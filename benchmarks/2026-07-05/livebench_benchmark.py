@@ -13,6 +13,15 @@ category is a hard error. Every other category (reasoning / math / data_analysis
 The scoring dispatch below is a faithful port of LiveBench's own
 ``gen_ground_truth_judgment.play_a_match_gt`` minus the coding branch, so a score
 here matches what LiveBench itself would assign.
+
+Attribution
+-----------
+Portions of this file (the ``score_livebench`` dispatch and the LaTeX-equivalence
+tie-breaker prompt) are adapted from LiveBench (https://github.com/livebench/livebench),
+Copyright the LiveBench authors, licensed under the Apache License, Version 2.0.
+Changes were made: the dispatch is reimplemented against this repo's row format,
+the coding branch is removed, and the AMPS_Hard tie-breaker is rerouted through
+OpenRouter. See ``THIRD_PARTY_NOTICES.md`` at the repo root. SPDX: Apache-2.0.
 """
 import argparse
 import csv
