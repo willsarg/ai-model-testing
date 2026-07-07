@@ -44,7 +44,8 @@ def infer_benchmark_lane(path: Path, row: dict[str, Any]) -> str:
         return "noncyber-security-top10"
     if name.startswith("noncyber-model-matrix"):
         return str(row.get("benchmark_lane") or "noncyber-model-matrix")
-    if name.startswith("juice-shop-security"):
+    if name.startswith("juice-"):
+        # every juice-* out-prefix is a juice_shop_security_benchmark run
         return "juice-shop-security"
     if name.startswith("provider-controlled"):
         return "provider-controlled"
@@ -59,7 +60,7 @@ def infer_benchmark_lane(path: Path, row: dict[str, Any]) -> str:
 
 def infer_harness_name(path: Path) -> str:
     name = path.name
-    if name.startswith("juice-shop-security"):
+    if name.startswith("juice-"):
         return "juice_shop_security_benchmark.py"
     if name.startswith("provider-controlled"):
         return "provider_controlled_benchmark.py"

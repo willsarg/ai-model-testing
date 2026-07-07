@@ -233,6 +233,13 @@ def test_infer_benchmark_lane_juice_shop_security():
     assert db.infer_benchmark_lane(p, {}) == "juice-shop-security"
 
 
+def test_infer_benchmark_lane_custom_juice_prefix_maps_to_juice_lane():
+    # any juice-* out-prefix is a juice_shop_security_benchmark run, so it
+    # lands in the juice-shop-security lane -- not a stem-guessed lane.
+    p = Path("juice-fast-cheap-top10-raw.jsonl")
+    assert db.infer_benchmark_lane(p, {}) == "juice-shop-security"
+
+
 def test_infer_benchmark_lane_noncyber_corrected_maps_to_base_lane():
     p = Path("noncyber-security-top10-corrected-raw.jsonl")
     assert db.infer_benchmark_lane(p, {}) == "noncyber-security-top10"
@@ -276,6 +283,11 @@ def test_infer_benchmark_lane_uses_row_benchmark_lane_when_no_prefix_match():
 
 def test_infer_harness_name_juice_shop_security():
     p = Path("juice-shop-security-deepseek-pro-smoke-raw.jsonl")
+    assert db.infer_harness_name(p) == "juice_shop_security_benchmark.py"
+
+
+def test_infer_harness_name_custom_juice_prefix():
+    p = Path("juice-fast-cheap-top10-raw.jsonl")
     assert db.infer_harness_name(p) == "juice_shop_security_benchmark.py"
 
 
@@ -363,4 +375,12 @@ def test_known_families_do_not_warn(recwarn):
     # they must NOT emit UnclassifiedArtifactWarning.
     db.infer_benchmark_lane(Path("frontier-full-suite-20260705-juice-raw.jsonl"), {})
     db.infer_experiment_name(Path("deepseek-flash-param-sweep-20260705-smoke-noncyber-raw.jsonl"), None)
+    assert not [w for w in recwarn.list if issubclass(w.category, db.UnclassifiedArtifactWarning)]
+
+
+def test_custom_juice_prefix_experiment_is_distinct_and_does_not_warn(recwarn):
+    # A custom juice-* out-prefix keeps its own experiment name (distinct
+    # study), but is a known family so the stem fallback must not warn.
+    p = Path("juice-fast-cheap-top10-raw.jsonl")
+    assert db.infer_experiment_name(p, None) == "juice-fast-cheap-top10"
     assert not [w for w in recwarn.list if issubclass(w.category, db.UnclassifiedArtifactWarning)]

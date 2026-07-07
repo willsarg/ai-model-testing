@@ -32,7 +32,7 @@ class UnclassifiedArtifactWarning(UserWarning):
 # name starts with none of these has no explicit classification rule, so lane /
 # experiment inference falls back to a stem heuristic and warns.
 KNOWN_ARTIFACT_PREFIXES = (
-    "juice-shop-security",
+    "juice-",
     "noncyber-model-matrix",
     "noncyber-security-top10",
     "provider-controlled",
