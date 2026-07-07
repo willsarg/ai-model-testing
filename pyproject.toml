@@ -23,7 +23,17 @@ package = true
 testpaths = ["tests"]
 pythonpath = ["src"]
 
+# Coverage is invoked explicitly (CI + audits) rather than via addopts: forcing
+# --cov on every run slows the red-green loop and makes single-file runs report
+# whole-package coverage. Run `uv run python -m pytest --cov` for a report.
+[tool.coverage.run]
+source = ["openrouter_testing"]
+
+[tool.coverage.report]
+show_missing = true
+
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
+    "pytest-cov>=5",
 ]
