@@ -289,6 +289,11 @@ def call_model(client, model, endpoint, prompt, max_tokens, reasoning_effort=Non
     usage = data.get("usage") or {}
     choice = (data.get("choices") or [{}])[0]
     completion_tokens = usage.get("completion_tokens") or 0
+    # novita (and OpenRouter generally) return the reasoning-token split inline,
+    # so we capture it here without the slower generation-metadata fetch. For a
+    # verbose reasoning model most of completion_tokens is reasoning, not answer.
+    completion_details = usage.get("completion_tokens_details") or {}
+    prompt_details = usage.get("prompt_tokens_details") or {}
     tps = completion_tokens / elapsed if elapsed > 0 and completion_tokens else 0
     return {
         "text": chat_text(data),
@@ -300,6 +305,8 @@ def call_model(client, model, endpoint, prompt, max_tokens, reasoning_effort=Non
         "finish_reason": choice.get("finish_reason"),
         "prompt_tokens": usage.get("prompt_tokens") or 0,
         "completion_tokens": completion_tokens,
+        "reasoning_tokens": completion_details.get("reasoning_tokens") or 0,
+        "cached_tokens": prompt_details.get("cached_tokens") or 0,
         "total_cost": float(usage.get("cost") or 0),
         "client_elapsed_sec": elapsed,
         "throughput_tps": tps,
@@ -334,6 +341,8 @@ def run_task(client, route, question, max_tokens, reasoning_effort=None):
         "total_cost": call["total_cost"],
         "prompt_tokens": call["prompt_tokens"],
         "completion_tokens": call["completion_tokens"],
+        "reasoning_tokens": call["reasoning_tokens"],
+        "cached_tokens": call["cached_tokens"],
         "client_elapsed_sec": call["client_elapsed_sec"],
         "throughput_tps": call["throughput_tps"],
         "ground_truth": question.get("ground_truth"),
@@ -347,6 +356,11 @@ def run_job(client, job, max_tokens, semaphores, reasoning_effort=None):
         return run_task(client, route, question, max_tokens, reasoning_effort)
 
 
+def _median(values):
+    values = [v for v in values if v]
+    return round(statistics.median(values), 2) if values else 0
+
+
 def aggregate(rows):
     groups = defaultdict(list)
     for row in rows:
@@ -358,6 +372,13 @@ def aggregate(rows):
             "model_group": group, "requested_model": model, "endpoint": endpoint,
             "category": category, "questions": len(items),
             "avg_score": round(statistics.mean(scores), 4) if scores else 0,
+            # speed/volume: tps (throughput) and tpa (tokens per answer), plus the
+            # reasoning-token split and wall-clock per question -- so the summary
+            # answers "how fast per task", not just "how accurate".
+            "median_tps": _median([float(r.get("throughput_tps") or 0) for r in items]),
+            "median_tokens_per_answer": _median([int(r.get("completion_tokens") or 0) for r in items]),
+            "median_reasoning_tokens": _median([int(r.get("reasoning_tokens") or 0) for r in items]),
+            "median_sec_per_question": _median([float(r.get("client_elapsed_sec") or 0) for r in items]),
             "cost": round(sum(float(r.get("total_cost") or 0) for r in items), 6),
         })
     return summary
