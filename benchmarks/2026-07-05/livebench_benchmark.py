@@ -104,6 +104,38 @@ def _openrouter_latex_equiv(x1, x2):
 _amps_utils.is_equiv_llm = _openrouter_latex_equiv
 
 
+def _threaded_run_with_timeout(func, args=(), timeout=8):
+    """Thread-based replacement for AMPS_Hard's ``run_with_timeout``. The upstream
+    version launches a ``multiprocessing.Process`` whose target is a local closure,
+    which can't be pickled under macOS's default 'spawn' start method -- so its
+    sympy equivalence check raised on every call and silently deflated AMPS_Hard
+    scores. A thread can't be hard-killed, so a genuinely hung sympy call leaks an
+    abandoned daemon thread (the same pragmatic tradeoff the Runner makes for a
+    stuck job), but the common case now returns correctly. Forking instead would
+    risk a fork-after-threads deadlock, since scoring runs inside worker threads."""
+    import queue as _queue
+    result_q = _queue.Queue()
+
+    def worker():
+        try:
+            result_q.put((True, func(*args)))
+        except Exception as exc:  # noqa: BLE001 - surfaced to the caller below
+            result_q.put((False, exc))
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError("Operation timed out")
+    ok, value = result_q.get()
+    if ok:
+        return value
+    raise value
+
+
+_amps_utils.run_with_timeout = _threaded_run_with_timeout
+
+
 def strip_think(text):
     """Match LiveBench's answer prep: drop <think>...</think> before scoring."""
     return THINK_TAG.sub("", text or "")
