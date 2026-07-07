@@ -11,27 +11,60 @@ stricter copies for every caller.
 from __future__ import annotations
 
 import json
+import os
+import warnings
 from pathlib import Path
 
 
+class MalformedJsonlWarning(UserWarning):
+    """A JSONL line could not be parsed and was skipped (see ``read_jsonl``)."""
+
+
 def write_jsonl(path, rows):
-    """Write ``rows`` as one JSON object per line (sorted keys, UTF-8)."""
-    with Path(path).open("w", encoding="utf-8") as f:
+    """Write ``rows`` as one JSON object per line (sorted keys, UTF-8), ATOMICALLY.
+
+    The final ``write_outputs`` rewrite targets the same file that rows were
+    streamed into during the run, so a naive truncate-in-place would, if the
+    process were killed mid-rewrite, leave the source-of-truth file corrupted
+    (old appends gone, new file partial). Writing a sibling ``.tmp`` and
+    ``os.replace``-ing it means the destination is only ever the fully-old or
+    fully-new file -- never a torn hybrid. ``os.replace`` is atomic on the same
+    filesystem, which the sibling temp guarantees.
+    """
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    os.replace(tmp, path)
 
 
 def read_jsonl(path):
     """Read a JSONL file into a list of dicts. Missing file -> ``[]``; blank
-    lines are skipped; invalid bytes are replaced rather than raising."""
+    lines are skipped; invalid bytes are replaced rather than raising.
+
+    A single malformed line is skipped (with a warning) rather than raising, so
+    a run killed mid-append -- which can leave a partial trailing line -- can
+    still be resumed from every intact row before it. Without this, one torn
+    line would defeat the whole resume path, which is exactly the crash-recovery
+    guarantee the streaming write is there to provide.
+    """
     path = Path(path)
     if not path.exists():
         return []
     rows = []
     with path.open(encoding="utf-8", errors="replace") as f:
-        for line in f:
-            if line.strip():
+        for lineno, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
                 rows.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                warnings.warn(
+                    f"skipping malformed JSONL line {lineno} in {path.name}: {exc}",
+                    MalformedJsonlWarning,
+                    stacklevel=2,
+                )
     return rows
 
 

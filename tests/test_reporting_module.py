@@ -41,6 +41,36 @@ def test_read_skips_blank_lines(tmp_path):
     assert reporting.read_jsonl(path) == [{"a": 1}, {"a": 2}]
 
 
+def test_write_is_atomic_no_tmp_left_behind(tmp_path):
+    # write_jsonl must land the file via a temp + os.replace, leaving no .tmp
+    path = tmp_path / "atomic.jsonl"
+    reporting.write_jsonl(path, [{"a": 1}])
+    assert path.exists()
+    assert not (tmp_path / "atomic.jsonl.tmp").exists()
+    # rewriting in place (the write_outputs pattern) still yields a clean file
+    reporting.write_jsonl(path, [{"a": 2}, {"a": 3}])
+    assert reporting.read_jsonl(path) == [{"a": 2}, {"a": 3}]
+    assert not (tmp_path / "atomic.jsonl.tmp").exists()
+
+
+def test_read_tolerates_torn_trailing_line(tmp_path):
+    # a kill mid-append can leave a partial final line; resume must still read
+    # every intact row before it rather than crashing on JSONDecodeError
+    path = tmp_path / "torn.jsonl"
+    path.write_text('{"a": 1}\n{"a": 2}\n{"a": 3, "partial"')  # torn last line
+    with pytest.warns(reporting.MalformedJsonlWarning):
+        rows = reporting.read_jsonl(path)
+    assert rows == [{"a": 1}, {"a": 2}]
+
+
+def test_read_tolerates_malformed_interior_line(tmp_path):
+    path = tmp_path / "mid.jsonl"
+    path.write_text('{"a": 1}\nnot json at all\n{"a": 3}\n')
+    with pytest.warns(reporting.MalformedJsonlWarning):
+        rows = reporting.read_jsonl(path)
+    assert rows == [{"a": 1}, {"a": 3}]
+
+
 @pytest.mark.parametrize("name", [
     "noncyber_security_top10_benchmark",
     "deepseek_flash_parameter_sweep",
