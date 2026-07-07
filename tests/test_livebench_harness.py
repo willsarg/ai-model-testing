@@ -5,25 +5,15 @@ dicts inline and score them directly. If LiveBench isn't installed (it's an
 optional external clone), the whole module skips rather than failing the suite.
 """
 
-import importlib.util
 import sys
-from pathlib import Path
 
 import pytest
 
 pytest.importorskip("livebench", reason="LiveBench not installed (optional external clone)")
 
-HARNESS = Path("/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks/livebench_benchmark.py")
-
-
-def _load():
-    spec = importlib.util.spec_from_file_location("livebench_harness_test", HARNESS)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-lb = _load()
+# Normal package import (not importlib-by-path): the harness is a real module now,
+# and importing it canonically is what lets --cov actually measure it.
+from openrouter_testing.benchmarks import livebench_benchmark as lb  # noqa: E402
 
 
 def _q(task, category, ground_truth, release="2024-11-25"):
