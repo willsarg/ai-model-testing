@@ -5,11 +5,27 @@ picklable), so the child never needs to import the test module.
 """
 
 import multiprocessing
+import queue as _queue
 import time
 
 import pytest
 
-from openrouter_testing.harness.mp_timeout import run_with_timeout
+from openrouter_testing.harness.mp_timeout import _worker, run_with_timeout
+
+
+def test_worker_enqueues_success_in_process():
+    # _worker runs in the spawned child, so run_with_timeout tests can't cover
+    # it; exercise it directly (parent-side) to lock its result protocol.
+    box = _queue.Queue()
+    _worker(box, abs, (-5,))
+    assert box.get() == (True, 5)
+
+
+def test_worker_enqueues_exception_in_process():
+    box = _queue.Queue()
+    _worker(box, int, ("not-a-number",))
+    ok, value = box.get()
+    assert ok is False and isinstance(value, ValueError)
 
 
 def test_returns_result():
