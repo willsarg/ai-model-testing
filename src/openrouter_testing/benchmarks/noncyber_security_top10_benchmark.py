@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import csv
-import importlib.util
 import itertools
 import os
 import statistics

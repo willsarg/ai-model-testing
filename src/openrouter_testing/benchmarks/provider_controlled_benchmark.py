@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import csv
-import importlib.util
 import os
 import statistics
 import argparse
@@ -18,7 +17,6 @@ from openrouter_testing.harness.reporting import import_sqlite, write_jsonl, wri
 from openrouter_testing.harness.model_call import meta_native_fields, speed_summary
 from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
-SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
 from openrouter_testing import scoring
 

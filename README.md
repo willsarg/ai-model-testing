@@ -9,8 +9,10 @@ This repo was extracted from ad hoc Codex work in `~/.codex/openrouter-benchmark
 - `src/openrouter_testing/`: reusable Python package code (see **Architecture**).
 - `src/openrouter_testing/openrouter_client.py`: shared OpenRouter access, backed by the official `openrouter` SDK. All model calls, provider pinning, and generation-metadata fetches route through here.
 - `src/openrouter_testing/harness/`: the shared harness machinery — scheduler, `Benchmark` base class, and reusable per-call / agentic / reporting building blocks.
-- `src/openrouter_testing/benchmark_db.py`: SQLite schema and import helpers.
-- `benchmarks/2026-07-05/`: runnable benchmark harnesses from the 2026-07-05 research pass — each a `Benchmark` subclass.
+- `src/openrouter_testing/db/`: SQLite storage — `schema`, `classify`, `importer`, re-exported through the `benchmark_db` facade.
+- `src/openrouter_testing/benchmarks/`: the runnable benchmark harnesses — each a `Benchmark` subclass. Run with `python -m openrouter_testing.benchmarks.<name>`.
+- `tools/`: corpus utilities (build the model catalog, rank providers, probe ZDR endpoints).
+- `archive/`: the pre-refactor monolith and one-shot rerun/retry scripts, kept for reference (not maintained).
 - `artifacts/2026-07-05/`: historical JSONL/TSV/Markdown outputs copied from `.codex`.
 - `data/model-results.sqlite`: SQLite corpus copied from `.codex`.
 - `docs/plans/`: implementation notes and migration plan.
@@ -26,7 +28,7 @@ Package modules:
 - **`scoring.py`** — the non-cyber task set (`TASKS`, `CACHE_TASK`) and the deterministic `check_score`.
 - **`catalog.py`** — per-endpoint completion-token caps (`load_endpoint_caps`, `effective_max_tokens`).
 - **`providers.py`** — provider tier registry / ranking (prefer tier 0–1 routes).
-- **`benchmark_db.py`** — SQLite schema and JSONL import.
+- **`benchmark_db.py`** — facade over the `db/` package (`schema` / `classify` / `importer`): SQLite schema and JSONL import.
 
 The `harness/` package holds the shared machinery:
 
@@ -39,14 +41,14 @@ The `harness/` package holds the shared machinery:
 
 ### The six harnesses
 
-All six harnesses in `benchmarks/2026-07-05/` are `Benchmark` subclasses:
+All six harnesses in `src/openrouter_testing/benchmarks/` are `Benchmark` subclasses:
 
 | Harness | Class | Shape |
 |---|---|---|
 | `noncyber_security_top10_benchmark.py` | `NoncyberBenchmark` | single-shot, concurrent, resume + streaming |
 | `deepseek_flash_parameter_sweep.py` | `DeepseekSweepBenchmark` | single-shot, 2-lane, resume + streaming + two-phase retry (`after_run`) |
 | `provider_controlled_benchmark.py` | `ProviderControlledBenchmark` | single-shot, serial |
-| `provider_controlled_rerun_no_length.py` | `RerunBenchmark` | single-shot serial + post-run merge |
+| `livebench_benchmark.py` | `LiveBenchBenchmark` | single-shot, concurrent — LiveBench tasks scored by LiveBench's own functions (coding disabled) |
 | `frontier_full_suite_benchmark.py` | `FrontierFullSuiteBenchmark` | single-shot, 2-lane, reasoning-effort axis |
 | `juice_shop_security_benchmark.py` | `JuiceShopBenchmark` | multi-turn agentic (drives `run_tool_loop`) |
 
@@ -88,7 +90,7 @@ docker run --rm -p 3000:3000 bkimminich/juice-shop
 Compile all migrated code:
 
 ```bash
-uv run python -m compileall src benchmarks
+uv run python -m compileall src
 ```
 
 Run the test suite (offline unit + regression tests):
@@ -100,19 +102,19 @@ uv run python -m pytest -q
 Import raw JSONL artifacts into SQLite:
 
 ```bash
-uv run python benchmarks/import_benchmark_results.py --db data/model-results.sqlite artifacts/2026-07-05
+uv run or-import-results --db data/model-results.sqlite artifacts/2026-07-05
 ```
 
 Snapshot current OpenRouter model and endpoint metadata for models already present in SQLite:
 
 ```bash
-uv run python benchmarks/snapshot_openrouter_metadata.py --db data/model-results.sqlite
+uv run or-snapshot-metadata --db data/model-results.sqlite
 ```
 
 Run a small DeepSeek Flash concurrency smoke:
 
 ```bash
-uv run python benchmarks/2026-07-05/deepseek_flash_parameter_sweep.py \
+uv run python -m openrouter_testing.benchmarks.deepseek_flash_parameter_sweep \
   --smoke \
   --force \
   --endpoint deepinfra/fp4 \
@@ -127,7 +129,7 @@ uv run python benchmarks/2026-07-05/deepseek_flash_parameter_sweep.py \
 Run the bounded DeepSeek Flash parameter sweep (defaults to the 7 ZDR + account-allowed endpoints):
 
 ```bash
-uv run python benchmarks/2026-07-05/deepseek_flash_parameter_sweep.py \
+uv run python -m openrouter_testing.benchmarks.deepseek_flash_parameter_sweep \
   --force \
   --soft-stop-usd 0.5 \
   --concurrency 7 \
@@ -147,7 +149,7 @@ Every harness runs through the SDK-backed client (`openrouter_client.py`) and st
 A fast, self-contained real run (no Juice Shop needed):
 
 ```bash
-uv run python benchmarks/2026-07-05/deepseek_flash_parameter_sweep.py \
+uv run python -m openrouter_testing.benchmarks.deepseek_flash_parameter_sweep \
   --force --skip-juice \
   --endpoint deepinfra/fp4 --endpoint novita/fp8 --endpoint parasail/fp8 \
   --endpoint atlas-cloud/fp4 --endpoint wandb/fp8 \
