@@ -109,7 +109,7 @@ class Runner:
             fut: concurrent.futures.Future = concurrent.futures.Future()
 
             def work():
-                if not fut.set_running_or_notify_cancel():
+                if not fut.set_running_or_notify_cancel():  # pragma: no cover - never cancelled here
                     return
                 try:
                     fut.set_result(self.run_one(job))
@@ -174,7 +174,7 @@ class Runner:
                 submit_more()
                 if total >= cfg.soft_stop_usd and not futures:
                     break
-        except KeyboardInterrupt:
+        except KeyboardInterrupt:  # pragma: no cover - interactive Ctrl-C only
             # Fall through so already-streamed rows are still returned to the
             # caller for its final flush. There is no executor to shut down --
             # the daemon workers are abandoned and reaped by the interpreter at

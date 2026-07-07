@@ -48,3 +48,29 @@ def test_main_imports_a_fixture_into_a_fresh_db(tmp_path, monkeypatch, capsys):
     assert con.execute("SELECT benchmark_lane FROM results").fetchone()[0] == "juice-shop-security"
     out = capsys.readouterr().out
     assert "Raw JSONL files found: 1" in out
+
+
+def test_find_raw_files_includes_raw_results_in_dir(tmp_path):
+    (tmp_path / "raw-results.jsonl").write_text("{}\n")
+    found = cli.find_raw_files([str(tmp_path)])
+    assert (tmp_path / "raw-results.jsonl").resolve() in found
+
+
+def test_main_prints_canonical_and_skips_on_reimport(tmp_path, monkeypatch, capsys):
+    raw = tmp_path / "raw-results.jsonl"  # classifies as canonical
+    raw.write_text(json.dumps({
+        "model_group": "g", "requested_model": "m", "endpoint": "e", "task_id": "t1",
+        "score": 1.0, "total_cost": 0.01, "benchmark_lane": "initial",
+    }) + "\n")
+    db = tmp_path / "c.sqlite"
+    argv = ["or-import-results", "--db", str(db), str(raw)]
+
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    out1 = capsys.readouterr().out
+    assert "Canonical results by lane" in out1 and "rows, $" in out1  # line 50 cost print
+
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()  # re-import identical file -> skipped
+    out2 = capsys.readouterr().out
+    assert "SKIP" in out2 and "Skipped unchanged files: 1" in out2

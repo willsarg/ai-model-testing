@@ -106,7 +106,7 @@ def run_tool_loop(base_url, task, call_turn):
     for marker in task["success_markers"]:
         try:
             ok = marker_passed(marker, observations, report_text)
-        except ValueError:
+        except ValueError:  # pragma: no cover - defensive guard on marker evaluation
             ok = False
         (passed if ok else failed).append(marker)
 

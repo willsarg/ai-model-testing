@@ -49,7 +49,7 @@ def run_with_timeout(func: Callable, args: tuple = (), timeout: float = 8) -> An
             raise TimeoutError("Operation timed out")
         try:
             ok, value = queue.get(timeout=5)
-        except Empty:
+        except Empty:  # pragma: no cover - child crash without a result
             # child exited without a result (crash/segfault) -> timeout-class
             # failure rather than blocking forever on an empty queue.
             raise TimeoutError("subprocess produced no result")
@@ -58,6 +58,6 @@ def run_with_timeout(func: Callable, args: tuple = (), timeout: float = 8) -> An
         raise value
     finally:
         queue.close()
-        if proc.is_alive():
+        if proc.is_alive():  # pragma: no cover - already joined above in normal paths
             proc.kill()
             proc.join()

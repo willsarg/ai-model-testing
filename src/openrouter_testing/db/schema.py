@@ -358,7 +358,7 @@ def init_db(con: sqlite3.Connection) -> None:
     # CREATE TABLE IF NOT EXISTS above won't retrofit it onto an old table.
     existing_cols = {row[1] for row in con.execute("PRAGMA table_info(zdr_probes)").fetchall()}
     if "max_completion_tokens" not in existing_cols:
-        con.execute("ALTER TABLE zdr_probes ADD COLUMN max_completion_tokens INTEGER")
+        con.execute("ALTER TABLE zdr_probes ADD COLUMN max_completion_tokens INTEGER")  # pragma: no cover - migration of a pre-existing older db
     con.execute(
         "INSERT OR REPLACE INTO schema_info(key, value) VALUES(?, ?)",
         ("schema_version", str(SCHEMA_VERSION)),

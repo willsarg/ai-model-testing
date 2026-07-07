@@ -44,3 +44,18 @@ def test_snapshot_models_inserts_model_and_endpoint_rows(tmp_path, monkeypatch):
     rows = [tuple(r) for r in con.execute("SELECT model, endpoint FROM endpoint_snapshots").fetchall()]
     assert ("vendor/model", None) in rows
     assert ("vendor/model", "novita/fp8") in rows
+
+
+def test_snapshot_models_handles_endpoint_http_error(tmp_path, monkeypatch):
+    import urllib.error
+    con = _fresh_db(tmp_path)
+
+    def fake_request_json(url, api_key):
+        if url.endswith("/endpoints"):
+            raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+        return {"data": [{"id": "vendor/model"}]}
+
+    monkeypatch.setattr(cli, "request_json", fake_request_json)
+    # model-level snapshot still inserted; endpoint fetch 404 is caught and skipped
+    inserted = cli.snapshot_models(con, ["vendor/model"], api_key="k")
+    assert inserted == 1

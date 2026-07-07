@@ -13,7 +13,7 @@ from openrouter_testing.config import load_project_env
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 
 
-def request_json(url, api_key):
+def request_json(url, api_key):  # pragma: no cover - thin urllib wrapper (network)
     headers = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -72,7 +72,7 @@ def snapshot_models(con, models, api_key):
     return inserted
 
 
-def main():
+def main():  # pragma: no cover - CLI entry: fetches from OpenRouter
     load_project_env()
     parser = argparse.ArgumentParser(description="Snapshot OpenRouter model/endpoint metadata into benchmark SQLite.")
     parser.add_argument(
