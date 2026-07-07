@@ -10,14 +10,8 @@ from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_proje
 from openrouter_testing.openrouter_client import make_client
 from openrouter_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_tsv  # noqa: F401
 
-SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
-spec = importlib.util.spec_from_file_location(
-    "noncyber_top10",
-    SCRIPT_DIR / "noncyber_security_top10_benchmark.py",
-)
-noncyber_top10 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(noncyber_top10)
+from openrouter_testing.benchmarks import noncyber_security_top10_benchmark as noncyber_top10
 
 provider_bench = noncyber_top10.provider_bench
 TASK_BY_ID = {task.task_id: task for task in noncyber_top10.TASKS}

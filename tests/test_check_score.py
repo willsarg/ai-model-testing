@@ -1,5 +1,5 @@
 """Regression tests pinning current behavior of check_score() and Task
-from benchmarks/2026-07-05/openrouter_benchmark.py.
+from archive/openrouter_benchmark.py.
 
 That module lives in a directory whose name is not a valid Python
 identifier (digits/hyphens), so it cannot be imported with a normal
@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 MODULE_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/benchmarks/2026-07-05/openrouter_benchmark.py"
+    "/Users/will/Documents/Github/local/openrouter_testing/archive/openrouter_benchmark.py"
 )
 
 

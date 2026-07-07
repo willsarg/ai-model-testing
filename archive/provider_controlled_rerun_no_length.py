@@ -12,11 +12,8 @@ from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import read_jsonl, write_jsonl, write_tsv  # noqa: F401
 from openrouter_testing.openrouter_client import make_client
 
-SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
-spec = importlib.util.spec_from_file_location("provider_bench", SCRIPT_DIR / "provider_controlled_benchmark.py")
-provider_bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(provider_bench)
+from openrouter_testing.benchmarks import provider_controlled_benchmark as provider_bench
 
 
 OUT_PREFIX = "provider-controlled-length-rerun"

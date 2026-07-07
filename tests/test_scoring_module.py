@@ -15,7 +15,7 @@ import pytest
 from openrouter_testing import scoring
 
 HARNESS_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/benchmarks/2026-07-05/openrouter_benchmark.py"
+    "/Users/will/Documents/Github/local/openrouter_testing/archive/openrouter_benchmark.py"
 )
 
 
