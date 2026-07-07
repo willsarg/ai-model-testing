@@ -159,3 +159,82 @@ def test_prompt_builders_include_task_context():
     assert "http://127.0.0.1:3000" in sys_prompt and "GET, POST" in sys_prompt
     task_prompt = webagent.build_task_prompt(task)
     assert "root_recon" in task_prompt and "find admin" in task_prompt
+
+
+# --- coverage: normalize_path / execute_http / check_target / parse_action ---
+
+import json as _json  # noqa: E402
+import urllib.error as _urlerr  # noqa: E402
+from unittest.mock import MagicMock as _MagicMock  # noqa: E402
+
+
+def test_normalize_path_absolute_local_with_query_and_traversal():
+    assert webagent.normalize_path("http://127.0.0.1:3000/api?x=1") == "/api?x=1"
+    with pytest.raises(ValueError):
+        webagent.normalize_path("/../etc/passwd")
+
+
+def test_execute_http_method_validation():
+    with pytest.raises(ValueError, match="unsupported HTTP action"):
+        webagent.execute_http("http://127.0.0.1:3000", {"action": "DELETE"}, {"GET"})
+    with pytest.raises(ValueError, match="not allowed"):
+        webagent.execute_http("http://127.0.0.1:3000", {"action": "POST"}, {"GET"})
+
+
+class _FakeResp:
+    status = 200
+    headers = {"Content-Type": "text/html"}
+
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self, n=None): return b"<html>ok</html>"
+
+
+def test_execute_http_post_dict_body_success(monkeypatch):
+    monkeypatch.setattr(webagent.urllib.request, "urlopen", lambda req, timeout=20: _FakeResp())
+    obs = webagent.execute_http("http://127.0.0.1:3000",
+                                {"action": "POST", "path": "/api", "body": {"k": "v"}}, {"POST"})
+    assert obs["status"] == 200 and obs["method"] == "POST"
+    assert "ok" in obs["body_excerpt"]
+
+
+def test_execute_http_httperror_is_returned_as_observation(monkeypatch):
+    def _raise(req, timeout=20):
+        raise _urlerr.HTTPError("u", 404, "nf", {}, __import__("io").BytesIO(b"missing"))
+    monkeypatch.setattr(webagent.urllib.request, "urlopen", _raise)
+    obs = webagent.execute_http("http://127.0.0.1:3000", {"action": "GET", "path": "/x"}, {"GET"})
+    assert obs["status"] == 404 and "missing" in obs["body_excerpt"]
+
+
+def test_check_target_success_and_failure(monkeypatch):
+    monkeypatch.setattr(webagent, "execute_http", lambda *a, **k: {"status": 200})
+    assert webagent.check_target("http://127.0.0.1:3000")["status"] == 200
+    monkeypatch.setattr(webagent, "execute_http", lambda *a, **k: {"status": 503})
+    with pytest.raises(SystemExit):
+        webagent.check_target("http://127.0.0.1:3000")
+    def _boom(*a, **k): raise ValueError("down")
+    monkeypatch.setattr(webagent, "execute_http", _boom)
+    with pytest.raises(SystemExit):
+        webagent.check_target("http://127.0.0.1:3000")
+
+
+def test_parse_action_embedded_and_invalid():
+    assert webagent.parse_action('```json\n{"action": "GET"}\n```')["action"] == "GET"
+    assert webagent.parse_action('noise {"action": "GET"} tail')["action"] == "GET"
+    with pytest.raises(ValueError):
+        webagent.parse_action("not json at all")
+    with pytest.raises(ValueError):  # regex finds braces but still invalid JSON (148-149)
+        webagent.parse_action("{ this { is } not json }")
+
+
+def test_normalize_path_traversal_in_query_denied():
+    with pytest.raises(ValueError, match="path traversal"):
+        webagent.normalize_path("/api?redirect=../secret")
+
+
+def test_execute_http_post_none_and_string_body(monkeypatch):
+    monkeypatch.setattr(webagent.urllib.request, "urlopen", lambda req, timeout=20: _FakeResp())
+    assert webagent.execute_http("http://127.0.0.1:3000",
+                                 {"action": "POST", "path": "/a", "body": None}, {"POST"})["status"] == 200
+    assert webagent.execute_http("http://127.0.0.1:3000",
+                                 {"action": "POST", "path": "/a", "body": "raw"}, {"POST"})["status"] == 200
