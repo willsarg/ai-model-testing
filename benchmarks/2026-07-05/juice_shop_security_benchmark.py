@@ -11,7 +11,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
 from openrouter_testing.harness.model_call import speed_summary
 from openrouter_testing.harness.agentic import run_tool_loop
 from openrouter_testing.openrouter_client import chat_text, is_retry_worthy, make_client, send_chat
@@ -67,15 +67,6 @@ def load_tasks(task_ids):
     if missing:
         raise SystemExit(f"Unknown task ids: {', '.join(sorted(missing))}")
     return selected
-
-
-def append_jsonl(path, row):
-    """Append one row to the raw JSONL as it completes. This is what makes an
-    agentic run crash-safe: an accidental Ctrl-C / kill can no longer discard
-    everything collected so far, because each row is already on disk. Mirrors
-    the streaming the noncyber / deepseek harnesses already do."""
-    with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
 def is_row_done(row):
@@ -167,16 +158,6 @@ def run_task(client, base_url, route, task, max_tokens):
         "model_outputs": json.dumps(model_outputs, ensure_ascii=False),
         "observations": json.dumps(run.observations, ensure_ascii=False),
     }
-
-
-def write_tsv(path, rows):
-    if not rows:
-        return
-    fields = [key for key in rows[0] if key not in {"observations", "report", "model_outputs"}] + ["report", "model_outputs", "observations"]
-    with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def aggregate(rows):

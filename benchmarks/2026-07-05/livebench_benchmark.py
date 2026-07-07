@@ -25,7 +25,6 @@ OpenRouter. See ``THIRD_PARTY_NOTICES.md`` at the repo root. SPDX: Apache-2.0.
 """
 import argparse
 import csv
-import json
 import re
 import statistics
 import threading
@@ -34,7 +33,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
 from openrouter_testing.harness.model_call import speed_summary
 from openrouter_testing.openrouter_client import chat_text, is_retry_worthy, make_client, send_chat
 
@@ -247,11 +246,6 @@ def parse_route(value):
     return tuple(parts)
 
 
-def append_jsonl(path, row):
-    with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
-
-
 def row_key(row):
     return (row.get("model_group"), row.get("requested_model"), row.get("endpoint"), row.get("task_id"))
 
@@ -373,16 +367,6 @@ def aggregate(rows):
             "cost": round(sum(float(r.get("total_cost") or 0) for r in items), 6),
         })
     return summary
-
-
-def write_tsv(path, rows):
-    if not rows:
-        return
-    fields = [k for k in rows[0].keys() if k != "output_text"] + ["output_text"]
-    with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def write_summary_tsv(path, summary):

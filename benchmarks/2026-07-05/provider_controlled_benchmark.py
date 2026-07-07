@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import csv
 import importlib.util
-import json
 import os
 import statistics
 import argparse
@@ -15,7 +14,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import import_sqlite, write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import import_sqlite, write_jsonl, write_tsv  # noqa: F401
 from openrouter_testing.harness.model_call import meta_native_fields, speed_summary
 from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
@@ -244,17 +243,6 @@ def row_key(row):
 
 def row_cost(row):
     return float(row.get("cost") or row.get("total_cost_meta") or 0)
-
-
-def write_tsv(path, rows):
-    if not rows:
-        return
-    fields = [k for k in rows[0].keys() if k != "output_text"] + ["output_text"]
-    with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
 
 
 def aggregate(rows):

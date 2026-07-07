@@ -2,7 +2,6 @@
 import argparse
 import csv
 import importlib.util
-import json
 import os
 import statistics
 from collections import Counter, defaultdict
@@ -10,7 +9,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import read_jsonl, write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import read_jsonl, write_jsonl, write_tsv  # noqa: F401
 from openrouter_testing.openrouter_client import make_client
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -23,17 +22,6 @@ spec.loader.exec_module(provider_bench)
 OUT_PREFIX = "provider-controlled-length-rerun"
 MAX_TOKENS = 1800
 SOFT_STOP_USD = 4.50
-
-
-def write_tsv(path, rows):
-    if not rows:
-        return
-    fields = [k for k in rows[0].keys() if k != "output_text"] + ["output_text"]
-    with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
 
 
 def length_contaminated_routes(path):

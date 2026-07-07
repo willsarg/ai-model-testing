@@ -10,10 +10,17 @@ stricter copies for every caller.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import warnings
 from pathlib import Path
+
+# Long free-text columns pushed to the end of a TSV so the leading columns stay
+# scannable. The union of every harness's trailing set; each harness only has a
+# subset present, and absent names are filtered out, so one default reproduces
+# every harness's column order.
+DEFAULT_TRAILING_COLUMNS = ("output_text", "report", "model_outputs", "observations")
 
 
 class MalformedJsonlWarning(UserWarning):
@@ -37,6 +44,39 @@ def write_jsonl(path, rows):
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
     os.replace(tmp, path)
+
+
+def append_jsonl(path, row):
+    """Append one row to a JSONL file (sorted keys, UTF-8). The per-row streaming
+    primitive: a harness calls this as each result completes, so an interrupted
+    run keeps everything already collected. The write-side counterpart to
+    ``write_jsonl``; every streaming harness had a byte-identical copy."""
+    with Path(path).open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def write_tsv(path, rows, trailing_columns=DEFAULT_TRAILING_COLUMNS):
+    """Write ``rows`` as a TSV, with long free-text columns moved to the end.
+
+    Columns are the UNION of every row's keys (not just ``rows[0]``): an error
+    row has fewer keys than a success row, so keying off the first row alone
+    silently dropped columns whenever an error sorted first -- a latent bug in
+    most of the per-harness copies this replaces. ``trailing_columns`` present in
+    the data are appended last in the given order; absent ones are ignored, so
+    the shared default reproduces each harness's original column order."""
+    if not rows:
+        return
+    keys = []
+    for row in rows:
+        for key in row:
+            if key not in keys:
+                keys.append(key)
+    trailing = [key for key in trailing_columns if key in keys]
+    fields = [key for key in keys if key not in trailing] + trailing
+    with Path(path).open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def read_jsonl(path):

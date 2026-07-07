@@ -2,7 +2,6 @@
 import csv
 import importlib.util
 import itertools
-import json
 import os
 import statistics
 import argparse
@@ -14,7 +13,7 @@ from pathlib import Path
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.openrouter_client import is_retry_worthy, make_client
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
 from openrouter_testing.harness.model_call import speed_summary
 
 # Endpoint-cap helpers now live in the package so every harness clamps the same
@@ -76,11 +75,6 @@ def parse_route(value):
     return tuple(parts)
 
 
-def append_jsonl(path, row):
-    with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
-
-
 def row_key(row):
     return (
         row.get("model_group"),
@@ -99,16 +93,6 @@ def is_row_done(row):
     if status_error:
         return not is_retry_worthy(status_error)
     return bool(row.get("output_text")) and row.get("finish_reason") == "stop"
-
-
-def write_tsv(path, rows):
-    if not rows:
-        return
-    fields = [key for key in rows[0].keys() if key != "output_text"] + ["output_text"]
-    with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def aggregate(rows):

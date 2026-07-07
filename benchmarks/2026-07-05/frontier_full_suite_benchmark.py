@@ -16,7 +16,7 @@ from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import import_sqlite, write_jsonl  # noqa: F401
+from openrouter_testing.harness.reporting import import_sqlite, write_jsonl, write_tsv  # noqa: F401
 from openrouter_testing.harness.model_call import speed_summary, summarize_chat_call
 from openrouter_testing.harness.agentic import run_tool_loop
 from openrouter_testing.openrouter_client import fetch_generation, make_client, send_chat
@@ -248,22 +248,6 @@ def row_key(row):
 
 def row_cost(row):
     return float(row.get("total_cost") or row.get("cost") or row.get("total_cost_meta") or 0)
-
-
-def write_tsv(path, rows):
-    if not rows:
-        return
-    keys = []
-    for row in rows:
-        for key in row.keys():
-            if key not in keys:
-                keys.append(key)
-    text_keys = [key for key in ["output_text", "report", "model_outputs", "observations"] if key in keys]
-    fields = [key for key in keys if key not in text_keys] + text_keys
-    with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def summarize(rows):

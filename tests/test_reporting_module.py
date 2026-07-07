@@ -123,3 +123,66 @@ def test_import_sqlite_imports_rows(tmp_path):
     reporting.import_sqlite(str(db), [raw])
     assert db.exists()
     assert sqlite3.connect(db).execute("select count(*) from results").fetchone()[0] == 1
+
+
+# --- shared append_jsonl + write_tsv (consolidated from per-harness copies) ----
+
+def test_append_jsonl_streams_and_roundtrips(tmp_path):
+    path = tmp_path / "stream.jsonl"
+    reporting.append_jsonl(path, {"b": 2, "a": 1})
+    reporting.append_jsonl(path, {"task_id": "x"})
+    # sorted keys on each appended line; both rows readable
+    assert path.read_text().splitlines()[0] == '{"a": 1, "b": 2}'
+    assert reporting.read_jsonl(path) == [{"a": 1, "b": 2}, {"task_id": "x"}]
+
+
+def test_write_tsv_uses_union_of_keys_not_first_row(tmp_path):
+    # the latent bug the consolidation fixes: an error row (fewer keys) first must
+    # NOT drop the extra columns of a later success row
+    rows = [
+        {"task_id": "t1", "status_error": "HTTP 429"},          # error row, fewer keys
+        {"task_id": "t2", "score": 1.0, "provider_name": "novita", "output_text": "hi"},
+    ]
+    path = tmp_path / "mixed.tsv"
+    reporting.write_tsv(path, rows)
+    header = path.read_text().splitlines()[0].split("\t")
+    assert {"task_id", "status_error", "score", "provider_name", "output_text"} <= set(header)
+
+
+def test_write_tsv_moves_trailing_columns_to_end(tmp_path):
+    rows = [{"output_text": "long", "task_id": "t", "report": "r", "score": 1}]
+    path = tmp_path / "order.tsv"
+    reporting.write_tsv(path, rows)
+    header = path.read_text().splitlines()[0].split("\t")
+    # long free-text columns pushed last, in DEFAULT_TRAILING_COLUMNS order
+    assert header[-2:] == ["output_text", "report"]
+    assert header[0] in ("task_id", "score")
+
+
+def test_write_tsv_empty_is_noop(tmp_path):
+    path = tmp_path / "empty.tsv"
+    reporting.write_tsv(path, [])
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("name", [
+    "noncyber_security_top10_benchmark",
+    "deepseek_flash_parameter_sweep",
+    "provider_controlled_benchmark",
+    "provider_controlled_rerun_no_length",
+    "frontier_full_suite_benchmark",
+    "juice_shop_security_benchmark",
+])
+def test_harness_reexports_write_tsv(name):
+    # locks the consolidation: a harness must use the shared write_tsv, not a local copy
+    module = _load(name)
+    assert module.write_tsv is reporting.write_tsv
+
+
+@pytest.mark.parametrize("name", [
+    "noncyber_security_top10_benchmark",
+    "juice_shop_security_benchmark",
+])
+def test_harness_reexports_append_jsonl(name):
+    module = _load(name)
+    assert module.append_jsonl is reporting.append_jsonl
