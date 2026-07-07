@@ -406,7 +406,24 @@ class LiveBenchBenchmark(Benchmark):
         return self.existing_rows
 
     def build_jobs(self):
-        jobs = [(route, question) for route in self.routes for question in self.questions]
+        # Round-robin interleave jobs across routes rather than emitting one
+        # route's whole question set before the next. The per-endpoint
+        # concurrency cap is a semaphore inside run_one, so with route-major
+        # ordering the Runner submits N jobs that are all the same endpoint,
+        # 5 acquire the semaphore and the rest block -- starving every other
+        # endpoint until the first route drains. Interleaving keeps all
+        # endpoints busy (same fix as the deepseek sweep's build_jobs).
+        per_route = [[(route, q) for q in self.questions] for route in self.routes]
+        jobs = []
+        idx = 0
+        more = True
+        while more:
+            more = False
+            for route_jobs in per_route:
+                if idx < len(route_jobs):
+                    jobs.append(route_jobs[idx])
+                    more = True
+            idx += 1
         if not self.completed:
             return jobs
         return [job for job in jobs if self.job_key(job) not in self.completed]

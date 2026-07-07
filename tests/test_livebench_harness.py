@@ -114,6 +114,24 @@ def test_build_jobs_skips_completed():
     assert ("g", "m", "novita/fp8", "qid-web_of_lies_v2") not in keys
 
 
+def test_build_jobs_interleaves_routes():
+    # jobs must round-robin across routes, not drain one route first -- with a
+    # per-endpoint semaphore, route-major ordering starves every other endpoint.
+    routes = [("g", "m1", "prov-a"), ("g", "m2", "prov-b"), ("g", "m3", "prov-c")]
+    questions = [_q("web_of_lies_v2", "reasoning", "a"), _q("spatial", "reasoning", "b")]
+    bench = lb.LiveBenchBenchmark(
+        client=None, routes=routes, questions=questions,
+        existing_rows=[], completed=set(), out_prefix="livebench-test",
+        max_tokens=64, soft_stop=0.0, concurrency=1, per_endpoint=1,
+        job_timeout=1.0, sqlite_db="",
+    )
+    endpoints = [job[0][2] for job in bench.build_jobs()]
+    # first three jobs hit three distinct endpoints (one full round), not the
+    # same endpoint three times.
+    assert endpoints[:3] == ["prov-a", "prov-b", "prov-c"]
+    assert len(endpoints) == 6
+
+
 def test_stamp_row_sets_per_category_lane():
     routes = [("g", "m", "novita/fp8")]
     bench = lb.LiveBenchBenchmark(
