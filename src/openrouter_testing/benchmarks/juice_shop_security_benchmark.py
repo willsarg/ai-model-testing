@@ -375,7 +375,7 @@ class JuiceShopBenchmark(Benchmark):
         print(f"Wrote {raw_path.name}, {raw_tsv_path.name}, {summary_path.name}, {md_path.name}")
 
 
-def main():
+def main():  # pragma: no cover - CLI entry: needs live Juice Shop + OpenRouter
     load_project_env()
     BASE.mkdir(parents=True, exist_ok=True)
     args = parse_args()
