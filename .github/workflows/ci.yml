@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync dependencies
+        run: uv sync
+
+      - name: Compile
+        run: uv run python -m compileall -q src tools archive
+
+      # LiveBench is an optional external clone, not in the lockfile, so its
+      # tests importorskip here -- the suite stays green without it. Coverage is
+      # reported (not yet gated) while the baseline is still being raised.
+      - name: Test
+        run: uv run python -m pytest -q --cov --cov-report=term-missing
