@@ -143,3 +143,205 @@ def test_stamp_row_sets_per_category_lane():
     row = {"category": "reasoning"}
     bench.stamp_row(row, None)
     assert row["benchmark_lane"] == "livebench-reasoning"
+
+
+# --- score_livebench dispatch: exercise every task-type branch ---------------
+
+import pytest as _pytest  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+from unittest.mock import MagicMock  # noqa: E402
+
+
+@_pytest.mark.parametrize("task,category", [
+    ("amc_2023", "math"), ("aime_2024", "math"), ("imo_2023", "math"),
+    ("cta", "data_analysis"), ("tablereformat", "data_analysis"),
+    ("tablejoin", "data_analysis"), ("consecutive_events", "data_analysis"),
+    ("integrals_with_game", "math"),
+    ("web_of_lies_v3", "reasoning"), ("house_traversal", "reasoning"),
+    ("zebra_puzzle", "reasoning"), ("spatial", "reasoning"),
+    ("theory_of_mind", "reasoning"), ("logic_with_navigation", "reasoning"),
+    ("sudoku", "reasoning"), ("typos", "language"), ("connections", "language"),
+    ("plot_unscrambling", "language"), ("some_unknown_task", "language"),
+])
+def test_score_livebench_dispatches_every_task_type_without_crashing(task, category):
+    score, cat, err = lb.score_livebench(_q(task, category, "1, 2, 3"), "answer \\boxed{1, 2, 3}")
+    assert isinstance(score, float)
+
+
+def test_score_livebench_math_contest_via_subtask_split():
+    q = _q("comp_amc_2023", "math", "5")
+    score, cat, err = lb.score_livebench(q, "\\boxed{5}")
+    assert cat == "math"
+
+
+# --- _openrouter_latex_equiv (AMPS tie-breaker, send_chat mocked) ------------
+
+def test_openrouter_latex_equiv_parses_yes(monkeypatch):
+    data = {"choices": [{"message": {"content": "Yes, equivalent"}}]}
+    monkeypatch.setattr(lb, "send_chat", MagicMock(return_value=(data, 1.0, None)))
+    monkeypatch.setattr(lb, "_tiebreak_client", object())
+    assert lb._openrouter_latex_equiv("x", "x") is True
+
+
+def test_openrouter_latex_equiv_raises_on_error(monkeypatch):
+    monkeypatch.setattr(lb, "send_chat", MagicMock(return_value=({}, 1.0, "HTTP 500")))
+    monkeypatch.setattr(lb, "_tiebreak_client", object())
+    with _pytest.raises(RuntimeError):
+        lb._openrouter_latex_equiv("x", "y")
+
+
+# --- call_model / run_task / run_job (send_chat mocked) ----------------------
+
+def _chat(text, **usage):
+    u = {"prompt_tokens": 5, "completion_tokens": 9, "cost": 0.001}
+    u.update(usage)
+    return {"id": "g1", "model": "m", "provider": "Novita",
+            "choices": [{"finish_reason": "stop", "message": {"content": text}}], "usage": u}
+
+
+def test_call_model_captures_metrics(monkeypatch):
+    monkeypatch.setattr(lb, "send_chat", MagicMock(return_value=(_chat("hi"), 3.0, None)))
+    call = lb.call_model(object(), "m", "novita/fp8", "prompt", 4096, reasoning_effort="low")
+    assert call["completion_tokens"] == 9 and call["status_error"] is None
+    assert call["throughput_tps"] == 3.0  # 9/3
+
+
+def test_run_task_and_run_job_build_a_scored_row(monkeypatch):
+    monkeypatch.setattr(lb, "send_chat", MagicMock(return_value=(_chat("\\boxed{no, yes, yes}"), 2.0, None)))
+    route = ("g", "m", "novita/fp8")
+    q = _q("web_of_lies_v2", "reasoning", "no, yes, yes")
+    row = lb.run_task(object(), route, q, 4096)
+    assert row["score"] == 1.0 and row["endpoint"] == "novita/fp8"
+    import threading
+    sems = {"novita": threading.Semaphore(1)}
+    row2 = lb.run_job(object(), (route, q), 4096, sems)
+    assert row2["task_id"] == q["question_id"]
+
+
+def test_run_task_records_model_error(monkeypatch):
+    monkeypatch.setattr(lb, "send_chat", MagicMock(return_value=({}, 1.0, "HTTP 429")))
+    row = lb.run_task(object(), ("g", "m", "novita/fp8"), _q("spatial", "reasoning", "x"), 4096)
+    assert row["status_error"] == "HTTP 429" and row["score"] == 0.0
+
+
+# --- load_livebench_questions (HF mocked) ------------------------------------
+
+def test_load_livebench_questions_filters(monkeypatch):
+    import livebench.common
+    items = [
+        {"question_id": "a", "task": "web_of_lies_v2", "category": "reasoning",
+         "livebench_release_date": "2024-11-25", "livebench_removal_date": None},
+        {"question_id": "b", "task": "spatial", "category": "reasoning",
+         "livebench_release_date": "2024-11-25", "livebench_removal_date": "2025-01-01"},  # retired
+    ]
+    monkeypatch.setattr(livebench.common, "get_hf_dataset", lambda category: list(items))
+    qs = lb.load_livebench_questions(["reasoning"], set(), None)
+    assert [q["question_id"] for q in qs] == ["a"]  # retired one filtered out
+
+
+def test_load_livebench_questions_rejects_coding():
+    with _pytest.raises(SystemExit):
+        lb.load_livebench_questions(["coding"], set(), None)
+
+
+# --- aggregate + benchmark plumbing -----------------------------------------
+
+def _bench(tmp_path, monkeypatch, completed=None):
+    monkeypatch.setattr(lb, "BASE", tmp_path)
+    routes = [("g", "m", "novita/fp8")]
+    qs = [_q("web_of_lies_v2", "reasoning", "a"), _q("spatial", "reasoning", "b")]
+    return lb.LiveBenchBenchmark(
+        client=object(), routes=routes, questions=qs, existing_rows=[],
+        completed=completed or set(), out_prefix="livebench-test", max_tokens=64,
+        soft_stop=1.0, concurrency=1, per_endpoint=1, job_timeout=5.0, sqlite_db="",
+    )
+
+
+def test_aggregate_and_benchmark_outputs(tmp_path, monkeypatch):
+    monkeypatch.setattr(lb, "send_chat", MagicMock(return_value=(_chat("\\boxed{a}"), 2.0, None)))
+    monkeypatch.setattr(lb, "import_sqlite", lambda *a, **k: None)
+    bench = _bench(tmp_path, monkeypatch)
+    assert bench.load_existing() == []
+    job = bench.build_jobs()[0]
+    row = bench.run_one(job)
+    bench.on_row(row)
+    bench.on_progress(job, row, 0.0, 0.0)
+    err = bench.error_row(job, "job_timeout_after_5s")
+    assert err["status_error"] == "job_timeout_after_5s"
+    assert bench.row_cost({"total_cost": "0.5"}) == 0.5
+    assert isinstance(bench.runner_config(), lb.RunnerConfig)
+    summary = lb.aggregate([row])
+    assert summary and summary[0]["questions"] == 1
+    bench.write_outputs([row], 0.0)
+    assert (tmp_path / "livebench-test-raw.jsonl").exists()
+
+
+def test_parse_args_defaults(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["lb", "--route", "g:m:novita/fp8"])
+    args = lb.parse_args()
+    assert args.max_tokens == 4096
+
+
+# --- remaining branch coverage ----------------------------------------------
+
+def test_score_amps_hard_branch_is_reached():
+    # exercises the amps_hard dispatch line (sympy runs in a subprocess);
+    # OPENAI_API_KEY is unset so the LLM tie-break path raises and is caught.
+    score, cat, err = lb.score_livebench(_q("amps_hard", "math", "\\frac{1}{2}"), "\\boxed{1}")
+    assert isinstance(score, float) and cat == "math"
+
+
+def test_score_instruction_following_branch(monkeypatch):
+    # ifbench_process_results is lazy-imported (its syllapy chain is fragile), so
+    # inject a fake utils module to make the branch importable and exercise it.
+    import sys as _sys
+    import types as _types
+    fake = _types.ModuleType("livebench.process_results.instruction_following.utils")
+    fake.ifbench_process_results = lambda question, answer, debug: 0.5
+    monkeypatch.setitem(_sys.modules,
+                        "livebench.process_results.instruction_following.utils", fake)
+    q = {"question_id": "if1", "task": "paraphrase", "category": "instruction_following",
+         "turns": ["do it"], "livebench_release_date": "2024-11-25"}
+    score, cat, err = lb.score_livebench(q, "answer")
+    assert score == 0.5 and cat == "instruction_following"
+
+
+def test_openrouter_latex_equiv_constructs_client_when_none(monkeypatch):
+    monkeypatch.setattr(lb, "_tiebreak_client", None)
+    monkeypatch.setattr(lb, "make_client", lambda *a, **k: object())
+    data = {"choices": [{"message": {"content": "no"}}]}
+    monkeypatch.setattr(lb, "send_chat", MagicMock(return_value=(data, 1.0, None)))
+    assert lb._openrouter_latex_equiv("x", "y") is False
+
+
+def test_load_questions_release_filter_and_max_per_task(monkeypatch):
+    import livebench.common
+    items = [
+        {"question_id": "a", "task": "spatial", "category": "reasoning",
+         "livebench_release_date": "2024-11-25", "livebench_removal_date": None},
+        {"question_id": "b", "task": "spatial", "category": "reasoning",
+         "livebench_release_date": "2024-11-25", "livebench_removal_date": None},
+        {"question_id": "c", "task": "spatial", "category": "reasoning",
+         "livebench_release_date": "2099-01-01", "livebench_removal_date": None},
+    ]
+    monkeypatch.setattr(livebench.common, "get_hf_dataset", lambda category: list(items))
+    qs = lb.load_livebench_questions(["reasoning"], {"2024-11-25"}, 1)
+    assert [q["question_id"] for q in qs] == ["a"]  # release-filtered to 2 then capped to 1/task
+
+
+def test_parse_route_invalid_raises():
+    with _pytest.raises(_pytest.importorskip("argparse").ArgumentTypeError):
+        lb.parse_route("no-colons")
+
+
+def test_module_row_key_and_benchmark_row_key(tmp_path, monkeypatch):
+    row = {"model_group": "g", "requested_model": "m", "endpoint": "e", "task_id": "t"}
+    assert lb.row_key(row) == ("g", "m", "e", "t")
+    bench = _bench(tmp_path, monkeypatch)
+    assert bench.row_key(row) == ("g", "m", "e", "t")
+
+
+def test_write_summary_tsv_empty_is_noop(tmp_path):
+    path = tmp_path / "empty.tsv"
+    lb.write_summary_tsv(path, [])
+    assert not path.exists()

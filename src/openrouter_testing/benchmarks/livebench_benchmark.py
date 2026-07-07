@@ -485,7 +485,7 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
+def main():  # pragma: no cover - CLI entry: needs OpenRouter + HuggingFace
     global AMPS_TIEBREAK_MODEL
     load_project_env()
     BASE.mkdir(parents=True, exist_ok=True)
