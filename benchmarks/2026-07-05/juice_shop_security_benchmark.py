@@ -45,16 +45,11 @@ DEFAULT_ROUTES = [
 ]
 
 
-def parse_routes(route_args):
-    if not route_args:
-        return DEFAULT_ROUTES
-    routes = []
-    for value in route_args:
-        parts = value.split(":", 2)
-        if len(parts) != 3:
-            raise SystemExit(f"Invalid route {value!r}; use group:model:endpoint")
-        routes.append(tuple(parts))
-    return routes
+def parse_route(value):
+    parts = value.split(":", 2)
+    if len(parts) != 3:
+        raise argparse.ArgumentTypeError(f"Invalid route {value!r}; expected group:model:endpoint")
+    return tuple(parts)
 
 
 def load_tasks(task_ids):
@@ -234,7 +229,7 @@ def write_markdown(path, summary, total_cost, base_url):
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", default="http://127.0.0.1:3000")
-    parser.add_argument("--routes", action="append", help="Route as group:model:endpoint. Repeat for multiple routes.")
+    parser.add_argument("--route", action="append", type=parse_route, help="Route as group:model:endpoint. Repeat for multiple routes.")
     parser.add_argument("--tasks", help="Comma-separated task ids. Defaults to all tasks.")
     parser.add_argument("--max-routes", type=int)
     parser.add_argument("--max-tasks", type=int)
@@ -392,7 +387,7 @@ def main():
 
     client = make_client()
 
-    routes = parse_routes(args.routes)
+    routes = args.route or DEFAULT_ROUTES
     if args.max_routes:
         routes = routes[:args.max_routes]
     task_ids = [part.strip() for part in args.tasks.split(",") if part.strip()] if args.tasks else None
