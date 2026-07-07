@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 MODULE_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/benchmarks/2026-07-05/"
+    "/Users/will/Documents/Github/local/openrouter_testing/tools/"
     "build_model_catalog.py"
 )
 
