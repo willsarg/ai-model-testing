@@ -22,13 +22,8 @@ from openrouter_testing.harness.model_call import speed_summary, summarize_chat_
 from openrouter_testing.harness.agentic import run_tool_loop
 from openrouter_testing.openrouter_client import fetch_generation, make_client, send_chat
 
-SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
-
-
-juice_spec = importlib.util.spec_from_file_location("juice", SCRIPT_DIR / "juice_shop_security_benchmark.py")
-juice = importlib.util.module_from_spec(juice_spec)
-juice_spec.loader.exec_module(juice)
+from openrouter_testing.benchmarks import juice_shop_security_benchmark as juice
 
 
 OUT_PREFIX = "frontier-full-suite-20260705"

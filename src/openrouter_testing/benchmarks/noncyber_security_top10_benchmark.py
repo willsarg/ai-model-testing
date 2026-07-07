@@ -22,11 +22,8 @@ from openrouter_testing.harness.model_call import speed_summary
 # globals, and main() calls the module-global name so monkeypatching still works).
 from openrouter_testing.catalog import effective_max_tokens, load_endpoint_caps  # noqa: F401
 
-SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
-spec = importlib.util.spec_from_file_location("provider_bench", SCRIPT_DIR / "provider_controlled_benchmark.py")
-provider_bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(provider_bench)
+from openrouter_testing.benchmarks import provider_controlled_benchmark as provider_bench
 
 
 ROUTES = [

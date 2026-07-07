@@ -13,7 +13,7 @@ import pytest
 from openrouter_testing import catalog
 
 NONCYBER_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/benchmarks/2026-07-05/noncyber_security_top10_benchmark.py"
+    "/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks/noncyber_security_top10_benchmark.py"
 )
 
 

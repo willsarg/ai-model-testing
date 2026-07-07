@@ -13,7 +13,7 @@ import pytest
 
 pytest.importorskip("livebench", reason="LiveBench not installed (optional external clone)")
 
-HARNESS = Path("/Users/will/Documents/Github/local/openrouter_testing/benchmarks/2026-07-05/livebench_benchmark.py")
+HARNESS = Path("/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks/livebench_benchmark.py")
 
 
 def _load():

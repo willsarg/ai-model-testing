@@ -12,7 +12,7 @@ import pytest
 
 from openrouter_testing.harness import reporting
 
-BM = Path("/Users/will/Documents/Github/local/openrouter_testing/benchmarks/2026-07-05")
+BM = Path("/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks")
 
 
 def _load(name):
@@ -75,7 +75,6 @@ def test_read_tolerates_malformed_interior_line(tmp_path):
     "noncyber_security_top10_benchmark",
     "deepseek_flash_parameter_sweep",
     "provider_controlled_benchmark",
-    "provider_controlled_rerun_no_length",
     "frontier_full_suite_benchmark",
     "juice_shop_security_benchmark",
 ])
@@ -87,7 +86,6 @@ def test_harness_reexports_write_jsonl(name):
 @pytest.mark.parametrize("name", [
     "noncyber_security_top10_benchmark",
     "deepseek_flash_parameter_sweep",
-    "provider_controlled_rerun_no_length",
 ])
 def test_harness_reexports_read_jsonl(name):
     module = _load(name)
@@ -169,7 +167,6 @@ def test_write_tsv_empty_is_noop(tmp_path):
     "noncyber_security_top10_benchmark",
     "deepseek_flash_parameter_sweep",
     "provider_controlled_benchmark",
-    "provider_controlled_rerun_no_length",
     "frontier_full_suite_benchmark",
     "juice_shop_security_benchmark",
 ])

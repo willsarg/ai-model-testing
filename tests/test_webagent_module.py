@@ -15,7 +15,7 @@ import pytest
 from openrouter_testing.harness import webagent
 
 JUICE = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/benchmarks/2026-07-05/juice_shop_security_benchmark.py"
+    "/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks/juice_shop_security_benchmark.py"
 )
 
 

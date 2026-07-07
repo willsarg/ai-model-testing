@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 MODULE_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/benchmarks/2026-07-05/"
+    "/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks/"
     "noncyber_security_top10_benchmark.py"
 )
 

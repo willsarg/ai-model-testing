@@ -29,13 +29,8 @@ from openrouter_testing.openrouter_client import (
     send_chat,
 )
 
-SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
-
-
-juice_spec = importlib.util.spec_from_file_location("juice", SCRIPT_DIR / "juice_shop_security_benchmark.py")
-juice = importlib.util.module_from_spec(juice_spec)
-juice_spec.loader.exec_module(juice)
+from openrouter_testing.benchmarks import juice_shop_security_benchmark as juice
 
 
 MODEL = "deepseek/deepseek-v4-flash"

@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 MODULE_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/benchmarks/2026-07-05/deepseek_flash_parameter_sweep.py"
+    "/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks/deepseek_flash_parameter_sweep.py"
 )
 
 
