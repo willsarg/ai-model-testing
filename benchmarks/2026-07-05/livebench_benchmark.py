@@ -269,7 +269,13 @@ def is_row_done(row):
     return "score" in row
 
 
-def call_model(client, model, endpoint, prompt, max_tokens, attempts=4):
+def call_model(client, model, endpoint, prompt, max_tokens, reasoning_effort=None, attempts=4):
+    extra = {}
+    if reasoning_effort:
+        # Reasoning models (e.g. deepseek-v4-flash) default to verbose traces that
+        # blow past max_tokens and dominate wall-clock; capping effort cuts token
+        # volume at the source -- faster calls AND less truncation.
+        extra["reasoning"] = {"effort": reasoning_effort}
     data, elapsed, err = send_chat(
         client,
         model=model,
@@ -278,6 +284,7 @@ def call_model(client, model, endpoint, prompt, max_tokens, attempts=4):
         temperature=0,
         provider={"order": [endpoint], "allow_fallbacks": False, "zdr": True},
         attempts=attempts,
+        **extra,
     )
     usage = data.get("usage") or {}
     choice = (data.get("choices") or [{}])[0]
@@ -299,9 +306,9 @@ def call_model(client, model, endpoint, prompt, max_tokens, attempts=4):
     }
 
 
-def run_task(client, route, question, max_tokens):
+def run_task(client, route, question, max_tokens, reasoning_effort=None):
     group, model, endpoint = route
-    call = call_model(client, model, endpoint, question["turns"][0], max_tokens)
+    call = call_model(client, model, endpoint, question["turns"][0], max_tokens, reasoning_effort)
     if call["status_error"]:
         score, category, eval_error = 0.0, question.get("category"), None
     else:
@@ -334,10 +341,10 @@ def run_task(client, route, question, max_tokens):
     }
 
 
-def run_job(client, job, max_tokens, semaphores):
+def run_job(client, job, max_tokens, semaphores, reasoning_effort=None):
     route, question = job
     with semaphores[route[2].split("/")[0]]:
-        return run_task(client, route, question, max_tokens)
+        return run_task(client, route, question, max_tokens, reasoning_effort)
 
 
 def aggregate(rows):
@@ -381,8 +388,8 @@ class LiveBenchBenchmark(Benchmark):
     are question loading and scoring via LiveBench's own process_results."""
 
     def __init__(self, client, routes, questions, *, existing_rows, completed,
-                 out_prefix, max_tokens, soft_stop, concurrency, per_endpoint,
-                 job_timeout, sqlite_db):
+                 out_prefix, max_tokens, reasoning_effort=None, soft_stop, concurrency,
+                 per_endpoint, job_timeout, sqlite_db):
         self.client = client
         self.routes = routes
         self.questions = questions
@@ -390,6 +397,7 @@ class LiveBenchBenchmark(Benchmark):
         self.completed = completed
         self.out_prefix = out_prefix
         self.max_tokens = max_tokens
+        self.reasoning_effort = reasoning_effort
         self.soft_stop = soft_stop
         self.concurrency = concurrency
         self.job_timeout = job_timeout
@@ -408,7 +416,7 @@ class LiveBenchBenchmark(Benchmark):
         return [job for job in jobs if self.job_key(job) not in self.completed]
 
     def run_one(self, job):
-        return run_job(self.client, job, self.max_tokens, self.semaphores)
+        return run_job(self.client, job, self.max_tokens, self.semaphores, self.reasoning_effort)
 
     def job_key(self, job):
         route, question = job
@@ -468,6 +476,10 @@ def parse_args():
     parser.add_argument("--release", action="append", help="Only include questions from this livebench_release_date. Repeat.")
     parser.add_argument("--max-per-task", type=int, help="Cap questions per LiveBench task (for smokes).")
     parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--reasoning-effort", default=None,
+                        help="Reasoning effort for the model call (e.g. low/medium/high/minimal). "
+                             "Unset = model default. Lower effort cuts token volume -> faster runs and "
+                             "less truncation on verbose reasoning models.")
     parser.add_argument("--amps-tiebreak-model", default=AMPS_TIEBREAK_MODEL,
                         help="OpenRouter model for AMPS_Hard's LaTeX-equivalence tie-breaker (math only). "
                              "Routes through openrouter_client, not a direct OpenAI call.")
@@ -525,6 +537,7 @@ def main():
         client, routes, questions,
         existing_rows=rows, completed=completed,
         out_prefix=args.out_prefix, max_tokens=args.max_tokens,
+        reasoning_effort=args.reasoning_effort,
         soft_stop=args.soft_stop_usd, concurrency=args.concurrency,
         per_endpoint=args.per_endpoint_concurrency, job_timeout=args.job_timeout_seconds,
         sqlite_db=args.sqlite_db,
