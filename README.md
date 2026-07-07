@@ -39,24 +39,23 @@ The `harness/` package holds the shared machinery:
 - **`webagent.py`** — localhost-only HTTP tool-use primitives: the `LOCAL_HOSTS` allowlist, path/header sanitizing, action parsing, marker evaluation, and prompt builders.
 - **`reporting.py`** — JSONL row I/O (`read_jsonl` / `write_jsonl`) and `import_sqlite`.
 
-### The six harnesses
+### The three harnesses
 
-All six harnesses in `src/openrouter_testing/benchmarks/` are `Benchmark` subclasses:
+All three harnesses in `src/openrouter_testing/benchmarks/` are `Benchmark` subclasses:
 
 | Harness | Class | Shape |
 |---|---|---|
 | `noncyber_security_top10_benchmark.py` | `NoncyberBenchmark` | single-shot, concurrent, resume + streaming |
-| `deepseek_flash_parameter_sweep.py` | `DeepseekSweepBenchmark` | single-shot, 2-lane, resume + streaming + two-phase retry (`after_run`) |
-| `provider_controlled_benchmark.py` | `ProviderControlledBenchmark` | single-shot, serial |
 | `livebench_benchmark.py` | `LiveBenchBenchmark` | single-shot, concurrent — LiveBench tasks scored by LiveBench's own functions (coding disabled) |
-| `frontier_full_suite_benchmark.py` | `FrontierFullSuiteBenchmark` | single-shot, 2-lane, reasoning-effort axis |
 | `juice_shop_security_benchmark.py` | `JuiceShopBenchmark` | multi-turn agentic (drives `run_tool_loop`) |
+
+Three earlier harnesses (`deepseek_flash_parameter_sweep`, `provider_controlled_benchmark`, `frontier_full_suite_benchmark`) were redundant matrix runners and have been retired to `archive/`; their historical corpus lanes remain classifiable.
 
 ### Writing a new benchmark
 
 Subclass `Benchmark`, implement the abstract methods, and let `run()` handle scheduling + soft-stop-safe output flushing. The only thing that makes a benchmark single-shot vs. agentic is what `run_one(job)` does:
 
-- **Single-shot** — call the model once and score it. See `ProviderControlledBenchmark` in `provider_controlled_benchmark.py`.
+- **Single-shot** — call the model once and score it. See `NoncyberBenchmark` in `noncyber_security_top10_benchmark.py`.
 - **Agentic** — drive `run_tool_loop(base_url, task, call_turn)` and build the row from the returned `AgenticRun`. See `JuiceShopBenchmark` in `juice_shop_security_benchmark.py`.
 
 Add resume by overriding `load_existing`; stream rows as they finish with `on_row`; do a post-run pass (e.g. retrying transient failures) with `after_run`. Keep any per-provider semaphore / token clamping inside `run_one` — the Runner is deliberately ignorant of it, which also keeps `run_one` the monkeypatch seam for tests.
@@ -111,55 +110,28 @@ Snapshot current OpenRouter model and endpoint metadata for models already prese
 uv run or-snapshot-metadata --db data/model-results.sqlite
 ```
 
-Run a small DeepSeek Flash concurrency smoke:
-
-```bash
-uv run python -m openrouter_testing.benchmarks.deepseek_flash_parameter_sweep \
-  --smoke \
-  --force \
-  --endpoint deepinfra/fp4 \
-  --endpoint novita/fp8 \
-  --max-presets 1 \
-  --concurrency 2 \
-  --per-endpoint-concurrency 1 \
-  --soft-stop-usd 0.03 \
-  --out-prefix deepseek-flash-param-concurrency-test
-```
-
-Run the bounded DeepSeek Flash parameter sweep (defaults to the 7 ZDR + account-allowed endpoints):
-
-```bash
-uv run python -m openrouter_testing.benchmarks.deepseek_flash_parameter_sweep \
-  --force \
-  --soft-stop-usd 0.5 \
-  --concurrency 7 \
-  --per-endpoint-concurrency 1
-```
-
 ## Running the benchmarks
 
-Every harness runs through the SDK-backed client (`openrouter_client.py`) and streams results to JSONL + TSV + SQLite as they complete. All harnesses need `OPENROUTER_API_KEY`; only the Juice Shop lanes need OWASP Juice Shop running at `http://127.0.0.1:3000` (`juice_shop_security_benchmark.py`, plus the frontier/deepseek suites unless run with `--skip-juice`).
+Every harness runs through the SDK-backed client (`openrouter_client.py`) and streams results to JSONL + TSV + SQLite as they complete. All harnesses need `OPENROUTER_API_KEY`; only the Juice Shop lanes need OWASP Juice Shop running at `http://127.0.0.1:3000` (`juice_shop_security_benchmark.py`).
 
 - **Spend is capped and partial results are never lost.** Each harness takes a soft-stop budget (`--soft-stop-usd`, or a module constant). When it trips, the run stops issuing calls but still flushes everything collected so far.
-- **Performance — use concurrency.** After each model call the metadata-rich harnesses fetch OpenRouter generation metadata (`provider_name`, native token counts, `generation_time`, cost). That endpoint is eventually-consistent, so it adds ~5–9s of polling per call. The concurrent harnesses (`noncyber`, `deepseek`, `juice`) hide this behind `--concurrency` by interleaving providers, so a real run wants high concurrency (e.g. `--concurrency 8`) across several `--endpoint`s. At `--concurrency 1–2` they will feel very slow. The serial harnesses default to `--concurrency 1` (`provider_controlled`, its rerun, and `frontier`) and pay that latency per call by design — all still share the same Runner, just with concurrency 1.
+- **Performance — use concurrency.** After each model call the metadata-rich harnesses fetch OpenRouter generation metadata (`provider_name`, native token counts, `generation_time`, cost). That endpoint is eventually-consistent, so it adds ~5–9s of polling per call. The concurrent harnesses (`noncyber`, `livebench`, `juice`) hide this behind `--concurrency` by interleaving providers, so a real run wants high concurrency (e.g. `--concurrency 8`) across several routes. At `--concurrency 1–2` they will feel very slow.
 - **Provider `HTTP 429`s** under concurrency are recorded as row errors, not crashes; lower `--per-endpoint-concurrency` or drop the throttled provider.
-- **The DeepSeek sweep auto-retries retry-worthy errors** (HTTP 429/5xx, transport errors) once, after its initial job set finishes. Non-retryable errors (HTTP 400/401/403/404, which would fail identically again) are not retried. Disable with `--no-auto-retry`.
-- **Resume is retry-aware across separate runs, too.** By default (without `--no-resume`) a job already recorded on disk as *succeeded*, or *failed non-retryably*, is skipped. A job recorded as failed with a retry-worthy error (429/5xx/transport) is **not** treated as done — just re-running the same command will pick it back up, without needing `--no-resume` (which would redo every job, including the ones that already succeeded).
+- **Resume is retry-aware across separate runs.** By default (without `--no-resume`) a job already recorded on disk as *succeeded*, or *failed non-retryably*, is skipped. A job recorded as failed with a retry-worthy error (429/5xx/transport) is **not** treated as done — just re-running the same command will pick it back up, without needing `--no-resume` (which would redo every job, including the ones that already succeeded).
 
-A fast, self-contained real run (no Juice Shop needed):
+A self-contained real run (no Juice Shop needed) — a bounded LiveBench pass:
 
 ```bash
-uv run python -m openrouter_testing.benchmarks.deepseek_flash_parameter_sweep \
-  --force --skip-juice \
-  --endpoint deepinfra/fp4 --endpoint novita/fp8 --endpoint parasail/fp8 \
-  --endpoint atlas-cloud/fp4 --endpoint wandb/fp8 \
-  --max-presets 2 --concurrency 8 --per-endpoint-concurrency 1 \
-  --soft-stop-usd 0.10
+uv run python -m openrouter_testing.benchmarks.livebench_benchmark \
+  --route "ling-2.6-flash:inclusionai/ling-2.6-flash:novita" \
+  --category reasoning --category math \
+  --concurrency 8 --per-endpoint-concurrency 4 \
+  --soft-stop-usd 0.50
 ```
 
 ## Current Context
 
-The SQLite corpus tracks raw rows, canonical results, route configs, model calls, endpoint snapshots, and imports. The current work item is DeepSeek Flash parameter/provider sweeps, with jobs interleaved across endpoints and streamed to SQLite as they complete.
+The SQLite corpus tracks raw rows, canonical results, route configs, model calls, endpoint snapshots, and imports. Three benchmarks are maintained — `noncyber`, `livebench`, `juice` — each interleaving jobs across routes and streaming to SQLite as they complete. Retired sweep harnesses live in `archive/`; their historical lanes remain in the corpus and stay classifiable.
 
 Concurrency note: `--concurrency` controls total worker count. `--per-endpoint-concurrency` throttles each provider route. Jobs are round-robin interleaved across endpoints so `--concurrency 6 --per-endpoint-concurrency 1` actually runs six different providers in parallel instead of queueing one provider at a time.
 
