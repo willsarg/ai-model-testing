@@ -35,6 +35,7 @@ from pathlib import Path
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl  # noqa: F401
+from openrouter_testing.harness.model_call import speed_summary
 from openrouter_testing.openrouter_client import chat_text, is_retry_worthy, make_client, send_chat
 
 # LiveBench scorers -- NON-CODING ONLY. Importing coding.utils would pull in the
@@ -356,11 +357,6 @@ def run_job(client, job, max_tokens, semaphores, reasoning_effort=None):
         return run_task(client, route, question, max_tokens, reasoning_effort)
 
 
-def _median(values):
-    values = [v for v in values if v]
-    return round(statistics.median(values), 2) if values else 0
-
-
 def aggregate(rows):
     groups = defaultdict(list)
     for row in rows:
@@ -372,13 +368,8 @@ def aggregate(rows):
             "model_group": group, "requested_model": model, "endpoint": endpoint,
             "category": category, "questions": len(items),
             "avg_score": round(statistics.mean(scores), 4) if scores else 0,
-            # speed/volume: tps (throughput) and tpa (tokens per answer), plus the
-            # reasoning-token split and wall-clock per question -- so the summary
-            # answers "how fast per task", not just "how accurate".
-            "median_tps": _median([float(r.get("throughput_tps") or 0) for r in items]),
-            "median_tokens_per_answer": _median([int(r.get("completion_tokens") or 0) for r in items]),
-            "median_reasoning_tokens": _median([int(r.get("reasoning_tokens") or 0) for r in items]),
-            "median_sec_per_question": _median([float(r.get("client_elapsed_sec") or 0) for r in items]),
+            # shared speed/volume columns (tps, tpa, reasoning, sec-per-question)
+            **speed_summary(items),
             "cost": round(sum(float(r.get("total_cost") or 0) for r in items), 6),
         })
     return summary

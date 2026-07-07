@@ -16,7 +16,7 @@ from pathlib import Path
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import import_sqlite, write_jsonl  # noqa: F401
-from openrouter_testing.harness.model_call import meta_native_fields
+from openrouter_testing.harness.model_call import meta_native_fields, speed_summary
 from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -295,6 +295,7 @@ def aggregate(rows):
             "prompt_tokens": int(prompt),
             "finish_reasons": "; ".join(f"{k}:{v}" for k, v in Counter(r.get("finish_reason") for r in items).most_common()),
             "providers": "; ".join(f"{k}:{v}" for k, v in Counter(r.get("provider_name") for r in items).most_common()),
+            **speed_summary(items),
         })
     return sorted(summary, key=lambda r: (r["model_group"], -r["avg_score"], r["p50_latency_ms"]))
 
@@ -305,6 +306,7 @@ def write_summary_tsv(path, rows):
         "avg_score", "total_cost", "score_per_cent", "p50_latency_ms", "avg_latency_ms",
         "p50_generation_ms", "p50_throughput_tps", "cache_rate_prompt", "cached_tokens",
         "prompt_tokens", "finish_reasons", "providers",
+        "median_tps", "median_tokens_per_answer", "median_reasoning_tokens", "median_sec_per_question",
     ]
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")

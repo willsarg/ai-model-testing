@@ -15,6 +15,7 @@ from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_proje
 from openrouter_testing.openrouter_client import is_retry_worthy, make_client
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl  # noqa: F401
+from openrouter_testing.harness.model_call import speed_summary
 
 # Endpoint-cap helpers now live in the package so every harness clamps the same
 # way; re-exported here for back-compat (callers/tests reach these as module
@@ -159,6 +160,7 @@ def aggregate(rows):
             "p50_throughput_tps": statistics.median(tps) if tps else 0,
             "finish_reasons": "; ".join(f"{k}:{v}" for k, v in Counter(row.get("finish_reason") for row in items).most_common()),
             "providers": "; ".join(f"{k}:{v}" for k, v in Counter(row.get("provider_name") for row in items).most_common()),
+            **speed_summary(items),
         })
     return sorted(summary, key=lambda row: (-row["effective_score"], -row["completion_rate"], -row["p50_throughput_tps"]))
 
@@ -169,7 +171,9 @@ def write_summary_tsv(path, rows):
         "strict_route_stop_completions", "route_matches", "length_count",
         "error_or_missing_count", "stop_avg_score", "completion_rate",
         "effective_score", "total_cost", "effective_score_per_cent",
-        "p50_latency_ms", "p50_throughput_tps", "finish_reasons", "providers",
+        "p50_latency_ms", "p50_throughput_tps",
+        "median_tps", "median_tokens_per_answer", "median_reasoning_tokens", "median_sec_per_question",
+        "finish_reasons", "providers",
     ]
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")

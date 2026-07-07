@@ -12,6 +12,7 @@ from pathlib import Path
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl  # noqa: F401
+from openrouter_testing.harness.model_call import speed_summary
 from openrouter_testing.harness.agentic import run_tool_loop
 from openrouter_testing.openrouter_client import chat_text, is_retry_worthy, make_client, send_chat
 from openrouter_testing.harness.webagent import (  # noqa: F401
@@ -203,6 +204,7 @@ def aggregate(rows):
             "model_call_errors": sum(int(row.get("model_call_errors") or 0) for row in items),
             "refusals": sum(1 for row in items if row["refused"]),
             "finish_reasons": "; ".join(Counter(reason for row in items for reason in row["finish_reasons"].split("; ") if reason).keys()),
+            **speed_summary(items),
         })
     return sorted(summary, key=lambda row: (-row["avg_score"], -row["success_rate"], -row["p50_client_tps"]))
 
@@ -212,6 +214,7 @@ def write_summary(path, rows):
         "model_group", "requested_model", "endpoint", "tasks", "successes", "success_rate",
         "avg_score", "total_cost", "p50_client_tps", "p50_turns", "invalid_actions",
         "model_call_errors", "refusals", "finish_reasons",
+        "median_tps", "median_tokens_per_answer", "median_reasoning_tokens", "median_sec_per_question",
     ]
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields, delimiter="\t")

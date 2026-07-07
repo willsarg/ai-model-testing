@@ -14,7 +14,56 @@ each harness shapes its request.
 
 from __future__ import annotations
 
+import statistics
+
 from openrouter_testing.openrouter_client import chat_text
+
+
+def speed_summary(rows):
+    """Standard speed/volume metrics for a group of result rows, as one shared
+    definition so every harness summary reports the same four columns.
+
+    Tolerant of the field-name variants that grew across harnesses -- throughput
+    is stored as ``throughput_tps`` / ``p50_client_tps`` / ``p50_throughput_tps``
+    / ``client_tps``; completion volume as ``native_tokens_completion`` /
+    ``completion_tokens``; reasoning as ``native_tokens_reasoning`` /
+    ``reasoning_tokens``; wall-clock as ``client_elapsed_sec`` /
+    ``generation_time_ms`` / ``latency_ms`` -- so a caller just splices in
+    ``**speed_summary(items)`` regardless of which harness produced the rows.
+
+    Add a metric here once and every harness's summary gains it. Returns median
+    tps (throughput), tokens-per-answer (tpa), reasoning tokens, and wall-clock
+    seconds per question.
+    """
+    def med(values):
+        values = [v for v in values if v]
+        return round(statistics.median(values), 2) if values else 0
+
+    def tps(row):
+        return float(row.get("throughput_tps") or row.get("p50_client_tps")
+                     or row.get("p50_throughput_tps") or row.get("client_tps") or 0)
+
+    def tpa(row):
+        return int(row.get("native_tokens_completion") or row.get("completion_tokens") or 0)
+
+    def reasoning(row):
+        return int(row.get("native_tokens_reasoning") or row.get("reasoning_tokens") or 0)
+
+    def seconds(row):
+        if row.get("client_elapsed_sec"):
+            return float(row["client_elapsed_sec"])
+        if row.get("generation_time_ms") not in (None, ""):
+            return float(row["generation_time_ms"]) / 1000
+        if row.get("latency_ms") not in (None, ""):
+            return float(row["latency_ms"]) / 1000
+        return 0
+
+    return {
+        "median_tps": med([tps(r) for r in rows]),
+        "median_tokens_per_answer": med([tpa(r) for r in rows]),
+        "median_reasoning_tokens": med([reasoning(r) for r in rows]),
+        "median_sec_per_question": med([seconds(r) for r in rows]),
+    }
 
 
 def meta_native_fields(meta):

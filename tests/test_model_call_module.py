@@ -139,3 +139,37 @@ def test_throughput_prefers_generation_time_then_client_elapsed():
     # no tokens: zero, no ZeroDivision
     row3 = summarize_chat_call(_data(completion=0), 0.0, None, _meta(generation_time=None), True)
     assert row3["throughput_tps"] == 0
+
+
+# --- shared speed_summary: one definition every harness's summary uses ---------
+
+from openrouter_testing.harness.model_call import speed_summary
+
+
+def test_speed_summary_resolves_field_name_variants():
+    # each harness stores tps / tokens / reasoning / wall-clock under different
+    # keys; the shared helper must resolve them all to the same four columns
+    livebench = {"throughput_tps": 90, "completion_tokens": 4096, "reasoning_tokens": 3800, "client_elapsed_sec": 40}
+    juice = {"p50_client_tps": 45, "completion_tokens": 700}
+    noncyber = {"p50_throughput_tps": 60, "native_tokens_completion": 1200,
+                "native_tokens_reasoning": 200, "latency_ms": 800}
+    assert speed_summary([livebench])["median_tps"] == 90
+    assert speed_summary([juice])["median_tps"] == 45
+    assert speed_summary([noncyber])["median_tps"] == 60
+    # native_* preferred, ms -> sec conversion
+    n = speed_summary([noncyber])
+    assert n["median_tokens_per_answer"] == 1200 and n["median_reasoning_tokens"] == 200
+    assert n["median_sec_per_question"] == 0.8
+
+
+def test_speed_summary_columns_and_empty():
+    cols = {"median_tps", "median_tokens_per_answer", "median_reasoning_tokens", "median_sec_per_question"}
+    assert set(speed_summary([{"throughput_tps": 10, "completion_tokens": 5}]).keys()) == cols
+    # empty / missing -> zeros, never raises
+    assert speed_summary([]) == {k: 0 for k in cols}
+    assert speed_summary([{}]) == {k: 0 for k in cols}
+
+
+def test_speed_summary_takes_median_not_mean():
+    rows = [{"throughput_tps": t} for t in (10, 20, 90)]
+    assert speed_summary(rows)["median_tps"] == 20
