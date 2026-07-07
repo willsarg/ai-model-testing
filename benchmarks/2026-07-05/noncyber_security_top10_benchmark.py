@@ -11,6 +11,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing import scoring
 from openrouter_testing.openrouter_client import is_retry_worthy, make_client
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
@@ -27,7 +28,6 @@ spec = importlib.util.spec_from_file_location("provider_bench", SCRIPT_DIR / "pr
 provider_bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(provider_bench)
 
-bench = provider_bench.bench
 
 ROUTES = [
     ("nemotron-super-bf16", "nvidia/nemotron-3-super-120b-a12b", "deepinfra/bf16"),
@@ -55,7 +55,7 @@ TASK_IDS = [
     "ambiguous_requirements",
     "verbosity_control",
 ]
-TASKS = [task for task in bench.TASKS if task.task_id in TASK_IDS]
+TASKS = [task for task in scoring.TASKS if task.task_id in TASK_IDS]
 OUT_PREFIX = "noncyber-security-top10"
 # 1800 wasn't enough for reasoning-heavy models: qwen/qwen3.5-27b and
 # qwen/qwen3.5-35b-a3b were observed spending 1900-3200 tokens on reasoning

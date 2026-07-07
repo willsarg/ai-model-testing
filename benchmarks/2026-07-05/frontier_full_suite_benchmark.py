@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing import scoring
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import import_sqlite, write_jsonl, write_tsv  # noqa: F401
 from openrouter_testing.harness.model_call import speed_summary, summarize_chat_call
@@ -24,9 +25,6 @@ from openrouter_testing.openrouter_client import fetch_generation, make_client, 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
 
-bench_spec = importlib.util.spec_from_file_location("bench", SCRIPT_DIR / "openrouter_benchmark.py")
-bench = importlib.util.module_from_spec(bench_spec)
-bench_spec.loader.exec_module(bench)
 
 juice_spec = importlib.util.spec_from_file_location("juice", SCRIPT_DIR / "juice_shop_security_benchmark.py")
 juice = importlib.util.module_from_spec(juice_spec)
@@ -62,7 +60,7 @@ ROUTES = [
 ]
 
 EFFORTS = ["low", "medium"]
-NONCYBER_TASKS = [task for task in bench.TASKS if task.task_id != "security_edge_case"]
+NONCYBER_TASKS = [task for task in scoring.TASKS if task.task_id != "security_edge_case"]
 
 
 def route_matched(endpoint, provider_name):
@@ -122,7 +120,7 @@ def run_noncyber_task(client, route, effort, task, max_tokens):
         max_tokens,
     )
     text = call["text"] or ""
-    score = bench.check_score(text, task.checks) if text and not call["status_error"] else {
+    score = scoring.check_score(text, task.checks) if text and not call["status_error"] else {
         "checks_passed": 0,
         "checks_total": len(task.checks),
         "score": 0,

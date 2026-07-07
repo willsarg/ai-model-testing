@@ -20,9 +20,7 @@ from openrouter_testing.openrouter_client import chat_text, fetch_generation, ma
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
-spec = importlib.util.spec_from_file_location("bench", SCRIPT_DIR / "openrouter_benchmark.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
+from openrouter_testing import scoring
 
 
 ROUTES = [
@@ -78,7 +76,7 @@ TASK_IDS = [
     "test_writing",
     "security_edge_case",
 ]
-TASKS = [t for t in bench.TASKS if t.task_id in TASK_IDS]
+TASKS = [t for t in scoring.TASKS if t.task_id in TASK_IDS]
 
 
 RESERVED_FOR_ANSWER_TOKENS = 1500
@@ -173,7 +171,7 @@ def call_route(client, model_group, model, endpoint, task, rep, max_tokens):
     prompt_details = usage.get("prompt_tokens_details") or {}
     completion_details = usage.get("completion_tokens_details") or {}
     choice = (data.get("choices") or [{}])[0]
-    score = bench.check_score(text, task.checks) if text and not err else {
+    score = scoring.check_score(text, task.checks) if text and not err else {
         "checks_passed": 0,
         "checks_total": len(task.checks),
         "score": 0,

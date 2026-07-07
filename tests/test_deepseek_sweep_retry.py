@@ -129,7 +129,7 @@ def test_retryable_response_error_row_is_not_done(mod):
 # ---------------------------------------------------------------------------
 
 
-def _load_fresh_module(tmp_path, call_counts):
+def _load_fresh_module(tmp_path, call_counts, monkeypatch):
     """A fresh module load simulates a fresh process invocation."""
     spec = importlib.util.spec_from_file_location("deepseek_flash_parameter_sweep_resume_test", MODULE_PATH)
     ds = importlib.util.module_from_spec(spec)
@@ -143,12 +143,15 @@ def _load_fresh_module(tmp_path, call_counts):
                     supported_parameters=(), price_prompt=0, price_completion=0)
     ]
     ds.juice.ensure_local_base_url = lambda url: url
-    ds.time.sleep = lambda *a, **k: None
-    ds.bench.TASKS = [
-        ds.bench.Task("json_schema", "format", "p", 10, ()),
-        ds.bench.Task("bug_diagnosis", "debugging", "p", 10, ()),
-        ds.bench.Task("patch_generation", "coding", "p", 10, ()),
-    ]
+    # scoring/time are SHARED package/stdlib modules (ds.scoring is the real
+    # scoring module now, not an isolated importlib copy), so override them via
+    # monkeypatch to auto-restore -- a bare assignment would leak into other tests.
+    monkeypatch.setattr(ds.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(ds.scoring, "TASKS", [
+        ds.scoring.Task("json_schema", "format", "p", 10, ()),
+        ds.scoring.Task("bug_diagnosis", "debugging", "p", 10, ()),
+        ds.scoring.Task("patch_generation", "coding", "p", 10, ()),
+    ])
 
     def fake_run_job(client, base_url, job, juice_max_tokens, semaphores):
         _lane, endpoint, preset_name, _params, task = job
@@ -177,7 +180,7 @@ def test_resume_retries_only_retry_worthy_failures_across_invocations(tmp_path, 
     argv = ["ds", "--skip-juice", "--max-presets", "1", "--endpoint", "fakeprov",
             "--sqlite-db", "", "--out-prefix", "resume-test"]
 
-    ds1 = _load_fresh_module(tmp_path, call_counts)
+    ds1 = _load_fresh_module(tmp_path, call_counts, monkeypatch)
     monkeypatch.setattr(sys, "argv", argv)
     ds1.main()
 
@@ -187,7 +190,7 @@ def test_resume_retries_only_retry_worthy_failures_across_invocations(tmp_path, 
     assert len(rows) == 3
 
     # Second, separate invocation against the same on-disk files.
-    ds2 = _load_fresh_module(tmp_path, call_counts)
+    ds2 = _load_fresh_module(tmp_path, call_counts, monkeypatch)
     monkeypatch.setattr(sys, "argv", argv)
     ds2.main()
 

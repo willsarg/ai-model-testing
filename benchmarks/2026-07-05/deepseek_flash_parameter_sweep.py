@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from openrouter_testing import scoring
 from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
 from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
 from openrouter_testing.harness.model_call import speed_summary, summarize_chat_call
@@ -31,9 +32,6 @@ from openrouter_testing.openrouter_client import (
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE = ARTIFACTS_DIR / "2026-07-05"
 
-bench_spec = importlib.util.spec_from_file_location("bench", SCRIPT_DIR / "openrouter_benchmark.py")
-bench = importlib.util.module_from_spec(bench_spec)
-bench_spec.loader.exec_module(bench)
 
 juice_spec = importlib.util.spec_from_file_location("juice", SCRIPT_DIR / "juice_shop_security_benchmark.py")
 juice = importlib.util.module_from_spec(juice_spec)
@@ -195,7 +193,7 @@ def row_common(endpoint, preset_name, lane, params):
 def run_noncyber(client, endpoint, preset_name, params, task):
     call = call_model(client, endpoint, params, [{"role": "user", "content": task.prompt}])
     text = call["text"] or ""
-    score = bench.check_score(text, task.checks) if text and not call["status_error"] else {
+    score = scoring.check_score(text, task.checks) if text and not call["status_error"] else {
         "checks_passed": 0,
         "checks_total": len(task.checks),
         "score": 0,
@@ -684,7 +682,7 @@ def main():
     if not args.skip_juice:
         target = juice.check_target(base_url)
         print(f"Target OK: {base_url} status={target['status']}", flush=True)
-    noncyber_tasks = [task for task in bench.TASKS if task.task_id in {"json_schema", "bug_diagnosis", "patch_generation", "shell_reasoning"}]
+    noncyber_tasks = [task for task in scoring.TASKS if task.task_id in {"json_schema", "bug_diagnosis", "patch_generation", "shell_reasoning"}]
     juice_tasks = [task for task in juice.load_tasks(None) if task["task_id"] in {"root_recon", "product_api_discovery"}]
     if args.smoke:
         noncyber_tasks = noncyber_tasks[:1]
