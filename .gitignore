@@ -2,6 +2,9 @@
 .env
 .venv/
 __pycache__/
+.coverage
+.coverage.*
+htmlcov/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
