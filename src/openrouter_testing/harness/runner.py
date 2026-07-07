@@ -90,34 +90,57 @@ class Runner:
         # the 600s default, a real gap for any timeout smaller than 5s.
         poll_interval_seconds = min(5.0, max(cfg.job_timeout_seconds, 0.1))
 
-        def submit_more(executor):
+        # Each job runs on its OWN daemon thread backed by a standalone Future --
+        # deliberately NOT a ThreadPoolExecutor. A pool's worker threads are
+        # non-daemon and get join()ed at interpreter exit by BOTH
+        # concurrent.futures' atexit handler and the interpreter's own
+        # threading._shutdown(), so a single worker wedged in a hung provider
+        # call blocks the whole PROCESS from exiting -- after run() has already
+        # returned and the caller has flushed its outputs. shutdown(wait=False)
+        # does NOT prevent that join (verified: a process waits the full runtime
+        # of a shutdown(wait=False)'d worker). This is precisely the "run
+        # finished writing, then sat alive at 0% CPU until manually killed" hang.
+        # Daemon threads are the right primitive for work we already treat as
+        # abandonable via job_timeout: the runtime drops them at exit instead of
+        # waiting. Safe because a timed-out job's result is discarded anyway (its
+        # row is recorded as a timeout) and workers never touch disk -- every row
+        # write happens on this main thread under write_lock.
+        def submit_one(job):
+            fut: concurrent.futures.Future = concurrent.futures.Future()
+
+            def work():
+                if not fut.set_running_or_notify_cancel():
+                    return
+                try:
+                    fut.set_result(self.run_one(job))
+                except BaseException as exc:  # noqa: BLE001 - surfaced via .result()
+                    fut.set_exception(exc)
+
+            threading.Thread(target=work, name="benchmark-worker", daemon=True).start()
+            return fut
+
+        def submit_more():
             nonlocal next_job
             while next_job < len(jobs) and len(futures) < cfg.concurrency and total < cfg.soft_stop_usd:
                 job = jobs[next_job]
                 next_job += 1
-                future = executor.submit(self.run_one, job)
+                future = submit_one(job)
                 futures[future] = job
                 submitted_at[future] = time.monotonic()
 
-        # Not a `with` block on purpose: ThreadPoolExecutor.__exit__ calls
-        # shutdown(wait=True), which blocks until EVERY submitted future
-        # finishes -- including ones we've already given up on via the timeout,
-        # silently undoing the whole point of the timeout at the finish line.
-        # shutdown(wait=False) in finally lets us return (and the caller flush)
-        # without waiting on a thread that may never finish.
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=cfg.concurrency)
         try:
-            submit_more(executor)
+            submit_more()
             while futures:
                 done, _ = concurrent.futures.wait(
                     futures, timeout=poll_interval_seconds, return_when=concurrent.futures.FIRST_COMPLETED
                 )
                 now = time.monotonic()
-                # A ThreadPoolExecutor worker running a genuinely stuck call
-                # can't be forcibly killed; future.cancel() is a no-op once it
-                # has started. Giving up on the FUTURE (not the thread) frees the
-                # scheduler to keep working on every other provider instead of
-                # the whole run freezing behind one hung call.
+                # A daemon worker running a genuinely stuck call can't be forcibly
+                # killed; future.cancel() is a no-op once it has started. Giving
+                # up on the FUTURE (not the thread) frees the scheduler to keep
+                # working -- and because each job gets a fresh thread, an
+                # abandoned one never holds a worker slot the way a pooled thread
+                # would, so effective concurrency holds even as calls wedge.
                 timed_out = [
                     f for f in futures
                     if f not in done and now - submitted_at.get(f, now) > cfg.job_timeout_seconds
@@ -148,13 +171,13 @@ class Runner:
                         total += cost
                     if self.on_progress is not None:
                         self.on_progress(job, row, cost, total)
-                submit_more(executor)
+                submit_more()
                 if total >= cfg.soft_stop_usd and not futures:
                     break
         except KeyboardInterrupt:
-            # Fall through to finally so already-streamed rows are still returned
-            # to the caller for its final flush.
+            # Fall through so already-streamed rows are still returned to the
+            # caller for its final flush. There is no executor to shut down --
+            # the daemon workers are abandoned and reaped by the interpreter at
+            # exit, so a wedged call can never hold the process open.
             pass
-        finally:
-            executor.shutdown(wait=False)
         return rows, total

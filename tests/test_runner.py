@@ -132,8 +132,8 @@ def test_stuck_job_times_out_without_blocking_the_run():
 
     def run_one(job):
         if job[3] == "stuck":
-            # never released within the test; short cap so the leaked worker
-            # thread doesn't add real wall-clock at interpreter exit.
+            # never released within the test; short cap so the abandoned worker
+            # thread doesn't add real wall-clock to the test suite's teardown.
             release.wait(timeout=2)
             return ok_row(job)
         return ok_row(job)
@@ -149,6 +149,40 @@ def test_stuck_job_times_out_without_blocking_the_run():
     by_task = {r["task_id"]: r for r in rows}
     assert by_task["fast"]["status_error"] is None
     assert by_task["stuck"]["status_error"] == "job_timeout_after_0s"
+
+
+def test_wedged_worker_is_a_daemon_so_it_cannot_block_interpreter_exit():
+    """The real-world hang this fixes: run() returns and the caller flushes, but
+    a worker still stuck in a hung provider call keeps the PROCESS alive because
+    non-daemon threads are join()ed at interpreter exit. Workers must be daemon
+    threads (and never pooled), so a wedged call is abandoned at exit, not
+    waited on. Asserts the fix at the mechanism level -- deterministically,
+    without spawning a subprocess to time interpreter shutdown."""
+    release = threading.Event()
+    workers = []
+
+    def run_one(job):
+        workers.append(threading.current_thread())
+        release.wait(30)  # genuinely wedged for the duration of the assertions
+        return ok_row(job)
+
+    cfg = RunnerConfig(concurrency=2, job_timeout_seconds=0.2)
+    try:
+        rows, _ = make_runner(run_one, config=cfg).run(
+            [("g", "m", "e", "t0"), ("g", "m", "e", "t1")]
+        )
+        # run() returned despite both jobs being wedged past the timeout
+        assert all("job_timeout" in r["status_error"] for r in rows)
+        # the still-wedged workers are daemon threads -> neither the
+        # concurrent.futures atexit handler nor threading._shutdown() will join
+        # them, so the process can exit even while they are stuck.
+        assert workers, "run_one should have started on worker threads"
+        assert all(w.is_alive() for w in workers), "workers must be genuinely wedged"
+        assert all(w.daemon for w in workers), "wedged workers must be daemon threads"
+    finally:
+        release.set()
+        for w in workers:
+            w.join(5)
 
 
 def test_run_one_is_looked_up_live_so_it_can_be_swapped():
