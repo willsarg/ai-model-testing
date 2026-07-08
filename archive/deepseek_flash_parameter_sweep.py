@@ -14,13 +14,13 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing import scoring
-from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
-from openrouter_testing.harness.model_call import speed_summary, summarize_chat_call
-from openrouter_testing.harness.agentic import run_tool_loop
-from openrouter_testing.openrouter_client import (
+from ai_model_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from ai_model_testing import scoring
+from ai_model_testing.harness.benchmark import Benchmark, RunnerConfig
+from ai_model_testing.harness.reporting import import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
+from ai_model_testing.harness.model_call import speed_summary, summarize_chat_call
+from ai_model_testing.harness.agentic import run_tool_loop
+from ai_model_testing.openrouter_client import (
     fetch_generation,
     get_credit_balance,
     is_retry_worthy,
@@ -29,7 +29,7 @@ from openrouter_testing.openrouter_client import (
 )
 
 BASE = ARTIFACTS_DIR / "2026-07-05"
-from openrouter_testing.benchmarks import juice_shop_security_benchmark as juice
+from ai_model_testing.benchmarks import juice_shop_security_benchmark as juice
 
 
 MODEL = "deepseek/deepseek-v4-flash"
@@ -382,7 +382,7 @@ def write_markdown(path, rows, total_cost):
 
 
 def append_stream_row(db_path, path, line_counts, lock, row):
-    from openrouter_testing import benchmark_db
+    from ai_model_testing import benchmark_db
 
     row_json = json.dumps(row, ensure_ascii=False, sort_keys=True)
     with lock:
@@ -687,7 +687,7 @@ def main():
     juice_path = BASE / f"{out_prefix}-juice-raw.jsonl"
     if args.force:
         if args.sqlite_db:
-            from openrouter_testing import benchmark_db
+            from ai_model_testing import benchmark_db
 
             con = benchmark_db.connect(args.sqlite_db)
             benchmark_db.init_db(con)

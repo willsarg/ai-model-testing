@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from openrouter_testing.harness.webagent import (
+from ai_model_testing.harness.webagent import (
     build_system_prompt,
     build_task_prompt,
     detect_refusal,

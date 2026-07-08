@@ -6,11 +6,11 @@ This repo was extracted from ad hoc Codex work in `~/.codex/openrouter-benchmark
 
 ## Layout
 
-- `src/openrouter_testing/`: reusable Python package code (see **Architecture**).
-- `src/openrouter_testing/openrouter_client.py`: shared OpenRouter access, backed by the official `openrouter` SDK. All model calls, provider pinning, and generation-metadata fetches route through here.
-- `src/openrouter_testing/harness/`: the shared harness machinery — scheduler, `Benchmark` base class, and reusable per-call / agentic / reporting building blocks.
-- `src/openrouter_testing/db/`: SQLite storage — `schema`, `classify`, `importer`, re-exported through the `benchmark_db` facade.
-- `src/openrouter_testing/benchmarks/`: the runnable benchmark harnesses — each a `Benchmark` subclass. Run with `python -m openrouter_testing.benchmarks.<name>`.
+- `src/ai_model_testing/`: reusable Python package code (see **Architecture**).
+- `src/ai_model_testing/openrouter_client.py`: shared OpenRouter access, backed by the official `openrouter` SDK. All model calls, provider pinning, and generation-metadata fetches route through here.
+- `src/ai_model_testing/harness/`: the shared harness machinery — scheduler, `Benchmark` base class, and reusable per-call / agentic / reporting building blocks.
+- `src/ai_model_testing/db/`: SQLite storage — `schema`, `classify`, `importer`, re-exported through the `benchmark_db` facade.
+- `src/ai_model_testing/benchmarks/`: the runnable benchmark harnesses — each a `Benchmark` subclass. Run with `python -m ai_model_testing.benchmarks.<name>`.
 - `tools/`: corpus utilities (build the model catalog, rank providers, probe ZDR endpoints).
 - `archive/`: the pre-refactor monolith and one-shot rerun/retry scripts, kept for reference (not maintained).
 - `artifacts/2026-07-05/`: historical JSONL/TSV/Markdown outputs copied from `.codex`.
@@ -20,7 +20,7 @@ This repo was extracted from ad hoc Codex work in `~/.codex/openrouter-benchmark
 
 ## Architecture
 
-There is **one way of doing everything**: every benchmark shares the building blocks in `src/openrouter_testing/`, so a new benchmark is written by subclassing and overriding, not by re-deriving orchestration.
+There is **one way of doing everything**: every benchmark shares the building blocks in `src/ai_model_testing/`, so a new benchmark is written by subclassing and overriding, not by re-deriving orchestration.
 
 Package modules:
 
@@ -41,7 +41,7 @@ The `harness/` package holds the shared machinery:
 
 ### The three harnesses
 
-All three harnesses in `src/openrouter_testing/benchmarks/` are `Benchmark` subclasses:
+All three harnesses in `src/ai_model_testing/benchmarks/` are `Benchmark` subclasses:
 
 | Harness | Class | Shape |
 |---|---|---|
@@ -74,7 +74,7 @@ Do not use the management key for benchmark model calls. OpenRouter accepts it a
 Model calls go through the official [`openrouter`](https://pypi.org/project/openrouter/) Python SDK, which `uv sync` installs along with the package:
 
 ```bash
-cd ~/Documents/Github/local/openrouter_testing
+cd ~/Documents/Github/local/ai-model-testing
 uv sync
 ```
 
@@ -122,7 +122,7 @@ Every harness runs through the SDK-backed client (`openrouter_client.py`) and st
 A self-contained real run (no Juice Shop needed) — a bounded LiveBench pass:
 
 ```bash
-uv run python -m openrouter_testing.benchmarks.livebench_benchmark \
+uv run python -m ai_model_testing.benchmarks.livebench_benchmark \
   --route "ling-2.6-flash:inclusionai/ling-2.6-flash:novita" \
   --category reasoning --category math \
   --concurrency 8 --per-endpoint-concurrency 4 \

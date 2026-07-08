@@ -1,11 +1,11 @@
-"""Tests for the or-snapshot-metadata CLI (was 0%). Network (request_json) is
+"""Tests for the amt-snapshot-metadata CLI (was 0%). Network (request_json) is
 monkeypatched, so no real OpenRouter call -- and the autouse offline guard would
 catch it if one slipped through."""
 
 import sqlite3
 
-from openrouter_testing import benchmark_db
-from openrouter_testing.cli import snapshot_metadata as cli
+from ai_model_testing import benchmark_db
+from ai_model_testing.cli import snapshot_metadata as cli
 
 
 def _fresh_db(tmp_path):

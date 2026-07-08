@@ -29,8 +29,8 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from openrouter_testing.config import DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.openrouter_client import make_client, send_chat
+from ai_model_testing.config import DEFAULT_DB_PATH, load_project_env
+from ai_model_testing.openrouter_client import make_client, send_chat
 
 PROBE_PROMPT = "Say OK."
 
@@ -240,7 +240,7 @@ def main():
     )
     args = parser.parse_args()
 
-    from openrouter_testing import benchmark_db
+    from ai_model_testing import benchmark_db
 
     con = benchmark_db.connect(args.sqlite_db)
     benchmark_db.init_db(con)

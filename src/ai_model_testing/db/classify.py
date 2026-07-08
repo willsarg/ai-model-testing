@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from openrouter_testing.db.schema import KNOWN_ARTIFACT_PREFIXES, _warn_unclassified  # noqa: F401
+from ai_model_testing.db.schema import KNOWN_ARTIFACT_PREFIXES, _warn_unclassified  # noqa: F401
 
 
 def infer_experiment_name(path: Path, row: dict[str, Any] | None = None) -> str:

@@ -3,6 +3,29 @@ revision = 3
 requires-python = ">=3.11"
 
 [[package]]
+name = "ai-model-testing"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "openrouter" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "pytest-cov" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "openrouter", specifier = ">=0.11" }]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=9.1.1" },
+    { name = "pytest-cov", specifier = ">=5" },
+]
+
+[[package]]
 name = "annotated-types"
 version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
@@ -208,29 +231,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/f8/e4/6408a4d0e9e18d6e65178297a20c62175567bceec613e6b8a9405651de67/openrouter-0.11.3.tar.gz", hash = "sha256:349ec72ccb1c879205eafc201baca0569f3031d87b4700d1820d539f65ecdf75", size = 354772, upload-time = "2026-07-03T20:00:33.924Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/1f/1e/95ac462ce2484e1bda01ca302631f7ac11fac227228c170b592f0c9593c2/openrouter-0.11.3-py3-none-any.whl", hash = "sha256:3d9c7483fb94f2d4f5f1256d619daac0698cb08b537997fbbc6240c5a8e5890f", size = 792565, upload-time = "2026-07-03T20:00:32.638Z" },
-]
-
-[[package]]
-name = "openrouter-testing"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "openrouter" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "pytest-cov" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "openrouter", specifier = ">=0.11" }]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=9.1.1" },
-    { name = "pytest-cov", specifier = ">=5" },
 ]
 
 [[package]]

@@ -12,11 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from openrouter_testing.harness import webagent
+from ai_model_testing.harness import webagent
 
-JUICE = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks/juice_shop_security_benchmark.py"
-)
+_REPO = Path(__file__).resolve().parents[1]
+JUICE = _REPO / "src/ai_model_testing/benchmarks/juice_shop_security_benchmark.py"
 
 
 @pytest.fixture(scope="module")

@@ -1,11 +1,11 @@
-"""Tests for the or-import-results CLI (was 0% covered; it's a packaged entry
+"""Tests for the amt-import-results CLI (was 0% covered; it's a packaged entry
 point). Offline: SQLite only, no network."""
 
 import json
 import sqlite3
 import sys
 
-from openrouter_testing.cli import import_results as cli
+from ai_model_testing.cli import import_results as cli
 
 
 def test_find_raw_files_globs_dir_for_raw_jsonl(tmp_path):
@@ -40,7 +40,7 @@ def test_main_imports_a_fixture_into_a_fresh_db(tmp_path, monkeypatch, capsys):
     raw.write_text(json.dumps(row) + "\n")
     db = tmp_path / "cli.sqlite"
 
-    monkeypatch.setattr(sys, "argv", ["or-import-results", "--db", str(db), str(raw)])
+    monkeypatch.setattr(sys, "argv", ["amt-import-results", "--db", str(db), str(raw)])
     cli.main()
 
     con = sqlite3.connect(db)
@@ -63,7 +63,7 @@ def test_main_prints_canonical_and_skips_on_reimport(tmp_path, monkeypatch, caps
         "score": 1.0, "total_cost": 0.01, "benchmark_lane": "initial",
     }) + "\n")
     db = tmp_path / "c.sqlite"
-    argv = ["or-import-results", "--db", str(db), str(raw)]
+    argv = ["amt-import-results", "--db", str(db), str(raw)]
 
     monkeypatch.setattr(sys, "argv", argv)
     cli.main()

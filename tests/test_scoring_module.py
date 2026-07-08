@@ -1,7 +1,7 @@
 """Pins that scoring lives in the package and the harness merely re-exports it.
 
 The whole point of relocating Task/TASKS/CACHE_TASK/check_score into
-``openrouter_testing.scoring`` is that there is exactly ONE definition. If a
+``ai_model_testing.scoring`` is that there is exactly ONE definition. If a
 future edit re-adds a local copy inside openrouter_benchmark.py, these identity
 checks fail -- catching the drift that previously let the finish_reason /
 contains_all bugs live in one harness and not its siblings.
@@ -12,11 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from openrouter_testing import scoring
+from ai_model_testing import scoring
 
-HARNESS_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/archive/openrouter_benchmark.py"
-)
+_REPO = Path(__file__).resolve().parents[1]
+HARNESS_PATH = _REPO / "archive/openrouter_benchmark.py"
 
 
 @pytest.fixture(scope="module")

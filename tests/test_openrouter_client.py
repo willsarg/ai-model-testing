@@ -1,4 +1,4 @@
-"""Offline unit tests for openrouter_testing.openrouter_client.
+"""Offline unit tests for ai_model_testing.openrouter_client.
 
 No real network calls are made. All SDK interactions are stubbed with plain
 duck-typed objects / unittest.mock so the tests are fast and deterministic.
@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from openrouter_testing import openrouter_client as oc
+from ai_model_testing import openrouter_client as oc
 
 
 class DummyResp:

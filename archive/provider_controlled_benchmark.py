@@ -11,14 +11,14 @@ import urllib.request
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import import_sqlite, write_jsonl, write_tsv  # noqa: F401
-from openrouter_testing.harness.model_call import meta_native_fields, speed_summary
-from openrouter_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
+from ai_model_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from ai_model_testing.harness.benchmark import Benchmark, RunnerConfig
+from ai_model_testing.harness.reporting import import_sqlite, write_jsonl, write_tsv  # noqa: F401
+from ai_model_testing.harness.model_call import meta_native_fields, speed_summary
+from ai_model_testing.openrouter_client import chat_text, fetch_generation, make_client, send_chat
 
 BASE = ARTIFACTS_DIR / "2026-07-05"
-from openrouter_testing import scoring
+from ai_model_testing import scoring
 
 
 ROUTES = [

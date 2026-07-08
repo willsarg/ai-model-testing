@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from openrouter_testing.harness.runner import Runner, RunnerConfig
+from ai_model_testing.harness.runner import Runner, RunnerConfig
 
 
 class Benchmark(ABC):

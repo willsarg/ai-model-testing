@@ -2,8 +2,8 @@
 harnesses use to land each completed row in SQLite before the run finishes, so a
 kill can't lose data) and delete_source_path. Offline: SQLite only."""
 
-from openrouter_testing import benchmark_db
-from openrouter_testing.db import importer
+from ai_model_testing import benchmark_db
+from ai_model_testing.db import importer
 
 
 def _db(tmp_path):

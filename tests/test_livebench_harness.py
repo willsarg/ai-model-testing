@@ -13,7 +13,7 @@ pytest.importorskip("livebench", reason="LiveBench not installed (optional exter
 
 # Normal package import (not importlib-by-path): the harness is a real module now,
 # and importing it canonically is what lets --cov actually measure it.
-from openrouter_testing.benchmarks import livebench_benchmark as lb  # noqa: E402
+from ai_model_testing.benchmarks import livebench_benchmark as lb  # noqa: E402
 
 
 def _q(task, category, ground_truth, release="2024-11-25"):
@@ -60,7 +60,7 @@ def test_amps_timeout_is_wired_to_killable_subprocess():
     # the GIL (observed: a 0.9s SQLite import stretched to 17 minutes). Guard the
     # wiring so nobody reintroduces the thread version.
     import livebench.process_results.math.AMPS_Hard.utils as amps
-    from openrouter_testing.harness.mp_timeout import run_with_timeout
+    from ai_model_testing.harness.mp_timeout import run_with_timeout
     assert amps.run_with_timeout is run_with_timeout
 
 

@@ -30,7 +30,7 @@ def load_endpoint_caps(sqlite_db, routes):
     """
     if not sqlite_db:
         return {}
-    from openrouter_testing import benchmark_db
+    from ai_model_testing import benchmark_db
 
     con = benchmark_db.connect(sqlite_db)
     caps = {}

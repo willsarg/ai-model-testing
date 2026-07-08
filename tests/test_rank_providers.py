@@ -9,10 +9,8 @@ from pathlib import Path
 
 import pytest
 
-MODULE_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/tools/"
-    "rank_providers.py"
-)
+_REPO = Path(__file__).resolve().parents[1]
+MODULE_PATH = _REPO / "tools" / "rank_providers.py"
 
 
 @pytest.fixture()

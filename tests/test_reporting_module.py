@@ -10,9 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from openrouter_testing.harness import reporting
+from ai_model_testing.harness import reporting
 
-BM = Path("/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks")
+_REPO = Path(__file__).resolve().parents[1]
+BM = _REPO / "src/ai_model_testing/benchmarks"
 
 
 def _load(name):

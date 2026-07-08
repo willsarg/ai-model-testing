@@ -13,9 +13,8 @@ from pathlib import Path
 
 import pytest
 
-MODULE_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/archive/openrouter_benchmark.py"
-)
+_REPO = Path(__file__).resolve().parents[1]
+MODULE_PATH = _REPO / "archive/openrouter_benchmark.py"
 
 
 def _load_module():

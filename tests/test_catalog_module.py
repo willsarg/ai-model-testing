@@ -10,11 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from openrouter_testing import catalog
+from ai_model_testing import catalog
 
-NONCYBER_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks/noncyber_security_top10_benchmark.py"
-)
+_REPO = Path(__file__).resolve().parents[1]
+NONCYBER_PATH = _REPO / "src/ai_model_testing/benchmarks/noncyber_security_top10_benchmark.py"
 
 
 @pytest.fixture(scope="module")

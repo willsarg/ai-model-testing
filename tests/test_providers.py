@@ -6,7 +6,7 @@ previously spread across the five copy-pasted route_matched variants
 provably a superset and can't silently change matching for a real provider.
 """
 
-from openrouter_testing import providers as p
+from ai_model_testing import providers as p
 
 
 # ---------------------------------------------------------------------------

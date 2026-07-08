@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import statistics
 
-from openrouter_testing.openrouter_client import chat_text
+from ai_model_testing.openrouter_client import chat_text
 
 
 def speed_summary(rows):

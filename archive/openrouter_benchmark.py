@@ -9,14 +9,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from openrouter_testing.config import ARTIFACTS_DIR, load_project_env
-from openrouter_testing.openrouter_client import make_client, send_response
+from ai_model_testing.config import ARTIFACTS_DIR, load_project_env
+from ai_model_testing.openrouter_client import make_client, send_response
 
 # Task/TASKS/CACHE_TASK/check_score now live in the package so the whole suite
 # shares one definition; re-exported here for back-compat (harnesses import this
 # script as `bench` and reference bench.TASKS / bench.check_score / bench.Task).
-from openrouter_testing.scoring import CACHE_TASK, Task, TASKS, check_score  # noqa: F401
-from openrouter_testing.harness.reporting import write_jsonl  # noqa: F401
+from ai_model_testing.scoring import CACHE_TASK, Task, TASKS, check_score  # noqa: F401
+from ai_model_testing.harness.reporting import write_jsonl  # noqa: F401
 
 
 MODELS = [

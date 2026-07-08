@@ -1,7 +1,7 @@
 [project]
-name = "openrouter-testing"
+name = "ai-model-testing"
 version = "0.1.0"
-description = "Local OpenRouter model and provider benchmark harnesses."
+description = "Local AI model and provider benchmark harnesses (OpenRouter-backed)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -9,8 +9,8 @@ dependencies = [
 ]
 
 [project.scripts]
-or-import-results = "openrouter_testing.cli.import_results:main"
-or-snapshot-metadata = "openrouter_testing.cli.snapshot_metadata:main"
+amt-import-results = "ai_model_testing.cli.import_results:main"
+amt-snapshot-metadata = "ai_model_testing.cli.snapshot_metadata:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -27,7 +27,7 @@ pythonpath = ["src"]
 # --cov on every run slows the red-green loop and makes single-file runs report
 # whole-package coverage. Run `uv run python -m pytest --cov` for a report.
 [tool.coverage.run]
-source = ["openrouter_testing"]
+source = ["ai_model_testing"]
 
 [tool.coverage.report]
 show_missing = true

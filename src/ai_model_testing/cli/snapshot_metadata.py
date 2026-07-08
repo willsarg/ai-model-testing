@@ -6,8 +6,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from openrouter_testing import benchmark_db
-from openrouter_testing.config import load_project_env
+from ai_model_testing import benchmark_db
+from ai_model_testing.config import load_project_env
 
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"

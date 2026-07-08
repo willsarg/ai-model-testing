@@ -11,7 +11,7 @@ from __future__ import annotations
 import threading
 import time
 
-from openrouter_testing.harness.runner import Runner, RunnerConfig
+from ai_model_testing.harness.runner import Runner, RunnerConfig
 
 
 # job shape: (group, model, endpoint, task_id) -- the shared single-shot shape.

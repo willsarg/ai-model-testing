@@ -7,7 +7,7 @@ an interrupt cuts the run short.
 
 from __future__ import annotations
 
-from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
+from ai_model_testing.harness.benchmark import Benchmark, RunnerConfig
 
 
 class ToyBenchmark(Benchmark):

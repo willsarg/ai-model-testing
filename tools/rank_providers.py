@@ -18,7 +18,7 @@ import argparse
 import statistics
 from collections import defaultdict
 
-from openrouter_testing.config import DEFAULT_DB_PATH, load_project_env
+from ai_model_testing.config import DEFAULT_DB_PATH, load_project_env
 
 
 def collect_stats(con):

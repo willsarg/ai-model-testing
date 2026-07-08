@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import pytest
 
-from openrouter_testing.harness import agentic
-from openrouter_testing.harness.agentic import AgenticRun, run_tool_loop
+from ai_model_testing.harness import agentic
+from ai_model_testing.harness.agentic import AgenticRun, run_tool_loop
 
 BASE = "http://127.0.0.1:3000"
 

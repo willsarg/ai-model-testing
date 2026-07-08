@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from openrouter_testing.harness.mp_timeout import _worker, run_with_timeout
+from ai_model_testing.harness.mp_timeout import _worker, run_with_timeout
 
 
 def test_worker_enqueues_success_in_process():

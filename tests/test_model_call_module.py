@@ -7,7 +7,7 @@ extra-fields insertion point preserves a harness's historical columns).
 
 from __future__ import annotations
 
-from openrouter_testing.harness.model_call import meta_native_fields, summarize_chat_call
+from ai_model_testing.harness.model_call import meta_native_fields, summarize_chat_call
 
 
 META_NATIVE_KEYS = [
@@ -143,7 +143,7 @@ def test_throughput_prefers_generation_time_then_client_elapsed():
 
 # --- shared speed_summary: one definition every harness's summary uses ---------
 
-from openrouter_testing.harness.model_call import speed_summary
+from ai_model_testing.harness.model_call import speed_summary
 
 
 def test_speed_summary_resolves_field_name_variants():

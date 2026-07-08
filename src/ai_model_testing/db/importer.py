@@ -10,8 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from openrouter_testing.db.schema import *  # noqa: F401,F403
-from openrouter_testing.db.classify import *  # noqa: F401,F403
+from ai_model_testing.db.schema import *  # noqa: F401,F403
+from ai_model_testing.db.classify import *  # noqa: F401,F403
 
 
 def get_or_create_experiment(con: sqlite3.Connection, name: str, description: str | None = None) -> int:

@@ -1,5 +1,5 @@
 """Regression tests pinning current behavior of the pure/deterministic
-helpers in openrouter_testing.benchmark_db.
+helpers in ai_model_testing.benchmark_db.
 
 These tests capture CURRENT behavior only (including any quirks) so a
 refactor cannot silently change semantics. pyproject.toml sets
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from openrouter_testing import benchmark_db as db
+from ai_model_testing import benchmark_db as db
 
 
 # ---------------------------------------------------------------------------

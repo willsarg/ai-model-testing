@@ -7,10 +7,10 @@ import statistics
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from openrouter_testing.config import ARTIFACTS_DIR, load_project_env
-from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import read_jsonl, write_jsonl, write_tsv  # noqa: F401
-from openrouter_testing.openrouter_client import make_client
+from ai_model_testing.config import ARTIFACTS_DIR, load_project_env
+from ai_model_testing.harness.benchmark import Benchmark, RunnerConfig
+from ai_model_testing.harness.reporting import read_jsonl, write_jsonl, write_tsv  # noqa: F401
+from ai_model_testing.openrouter_client import make_client
 
 BASE = ARTIFACTS_DIR / "2026-07-05"
 

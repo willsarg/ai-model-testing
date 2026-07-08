@@ -9,17 +9,17 @@ import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing import scoring
-from openrouter_testing.openrouter_client import chat_text, fetch_generation, is_retry_worthy, make_client, send_chat
-from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
-from openrouter_testing.harness.model_call import meta_native_fields, speed_summary
+from ai_model_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from ai_model_testing import scoring
+from ai_model_testing.openrouter_client import chat_text, fetch_generation, is_retry_worthy, make_client, send_chat
+from ai_model_testing.harness.benchmark import Benchmark, RunnerConfig
+from ai_model_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
+from ai_model_testing.harness.model_call import meta_native_fields, speed_summary
 
 # Endpoint-cap helpers now live in the package so every harness clamps the same
 # way; re-exported here for back-compat (callers/tests reach these as module
 # globals, and main() calls the module-global name so monkeypatching still works).
-from openrouter_testing.catalog import effective_max_tokens, load_endpoint_caps  # noqa: F401
+from ai_model_testing.catalog import effective_max_tokens, load_endpoint_caps  # noqa: F401
 
 BASE = ARTIFACTS_DIR / "2026-07-05"
 

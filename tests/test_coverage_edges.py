@@ -3,8 +3,8 @@ openrouter_client error/retry helpers, and CLI edge paths."""
 
 from pathlib import Path
 
-from openrouter_testing import benchmark_db as db
-from openrouter_testing import openrouter_client as oc
+from ai_model_testing import benchmark_db as db
+from ai_model_testing import openrouter_client as oc
 
 
 # --- db classification: livebench + is_canonical branches -------------------

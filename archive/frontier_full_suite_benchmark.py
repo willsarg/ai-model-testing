@@ -13,16 +13,16 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing import scoring
-from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import import_sqlite, write_jsonl, write_tsv  # noqa: F401
-from openrouter_testing.harness.model_call import speed_summary, summarize_chat_call
-from openrouter_testing.harness.agentic import run_tool_loop
-from openrouter_testing.openrouter_client import fetch_generation, make_client, send_chat
+from ai_model_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from ai_model_testing import scoring
+from ai_model_testing.harness.benchmark import Benchmark, RunnerConfig
+from ai_model_testing.harness.reporting import import_sqlite, write_jsonl, write_tsv  # noqa: F401
+from ai_model_testing.harness.model_call import speed_summary, summarize_chat_call
+from ai_model_testing.harness.agentic import run_tool_loop
+from ai_model_testing.openrouter_client import fetch_generation, make_client, send_chat
 
 BASE = ARTIFACTS_DIR / "2026-07-05"
-from openrouter_testing.benchmarks import juice_shop_security_benchmark as juice
+from ai_model_testing.benchmarks import juice_shop_security_benchmark as juice
 
 
 OUT_PREFIX = "frontier-full-suite-20260705"

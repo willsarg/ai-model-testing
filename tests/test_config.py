@@ -3,7 +3,7 @@ load_project_env's setdefault can't leak into other tests."""
 
 import pytest
 
-from openrouter_testing import config
+from ai_model_testing import config
 
 
 def test_load_project_env_parses_keys_and_ignores_comments_blanks_and_bare_lines(tmp_path, monkeypatch):

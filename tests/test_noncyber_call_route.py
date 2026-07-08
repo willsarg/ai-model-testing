@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from openrouter_testing.benchmarks import noncyber_security_top10_benchmark as _noncyber
+from ai_model_testing.benchmarks import noncyber_security_top10_benchmark as _noncyber
 
 
 @pytest.fixture()

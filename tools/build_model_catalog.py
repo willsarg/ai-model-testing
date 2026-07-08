@@ -12,8 +12,8 @@ import json
 import re
 from datetime import datetime, timezone
 
-from openrouter_testing.config import DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.openrouter_client import make_client
+from ai_model_testing.config import DEFAULT_DB_PATH, load_project_env
+from ai_model_testing.openrouter_client import make_client
 
 # Same open-weight publisher filter used throughout this session's model-gap
 # analysis. Excludes proprietary API-only vendors (anthropic, openai,
@@ -111,7 +111,7 @@ def main():
     parser.add_argument("--all-models", action="store_true", help="Include proprietary models too, not just open-weight.")
     args = parser.parse_args()
 
-    from openrouter_testing import benchmark_db
+    from ai_model_testing import benchmark_db
 
     client = make_client()
     models = client.models.list().model_dump(by_alias=True)

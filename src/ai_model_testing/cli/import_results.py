@@ -2,8 +2,8 @@
 import argparse
 from pathlib import Path
 
-from openrouter_testing import benchmark_db
-from openrouter_testing.config import ARTIFACTS_DIR
+from ai_model_testing import benchmark_db
+from ai_model_testing.config import ARTIFACTS_DIR
 
 
 def find_raw_files(paths):

@@ -6,12 +6,12 @@ import argparse
 import sys
 from pathlib import Path
 
-from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.openrouter_client import make_client
-from openrouter_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_tsv  # noqa: F401
+from ai_model_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from ai_model_testing.openrouter_client import make_client
+from ai_model_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_tsv  # noqa: F401
 
 BASE = ARTIFACTS_DIR / "2026-07-05"
-from openrouter_testing.benchmarks import noncyber_security_top10_benchmark as noncyber_top10
+from ai_model_testing.benchmarks import noncyber_security_top10_benchmark as noncyber_top10
 
 provider_bench = noncyber_top10.provider_bench
 TASK_BY_ID = {task.task_id: task for task in noncyber_top10.TASKS}

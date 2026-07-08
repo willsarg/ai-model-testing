@@ -6,10 +6,8 @@ import importlib.util
 from pathlib import Path
 
 
-MODULE_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/src/openrouter_testing/benchmarks/"
-    "noncyber_security_top10_benchmark.py"
-)
+_REPO = Path(__file__).resolve().parents[1]
+MODULE_PATH = _REPO / "src/ai_model_testing/benchmarks/noncyber_security_top10_benchmark.py"
 
 
 def load_module():
@@ -182,7 +180,7 @@ def test_run_job_uses_clamped_max_tokens(monkeypatch):
 
 def test_load_endpoint_caps_reads_from_zdr_probes(tmp_path):
     mod = load_module()
-    from openrouter_testing import benchmark_db
+    from ai_model_testing import benchmark_db
 
     db_path = tmp_path / "test.sqlite"
     con = benchmark_db.connect(str(db_path))

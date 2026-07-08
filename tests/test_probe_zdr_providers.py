@@ -10,10 +10,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-MODULE_PATH = Path(
-    "/Users/will/Documents/Github/local/openrouter_testing/tools/"
-    "probe_zdr_providers.py"
-)
+_REPO = Path(__file__).resolve().parents[1]
+MODULE_PATH = _REPO / "tools" / "probe_zdr_providers.py"
 
 
 @pytest.fixture()
@@ -281,7 +279,7 @@ def test_discover_endpoints_returns_tag_and_max_completion_tokens(mod, monkeypat
 
 
 def _fresh_db():
-    from openrouter_testing import benchmark_db
+    from ai_model_testing import benchmark_db
 
     con = benchmark_db.connect(":memory:")
     benchmark_db.init_db(con)

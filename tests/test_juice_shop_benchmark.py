@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from openrouter_testing.benchmarks import juice_shop_security_benchmark as juice
+from ai_model_testing.benchmarks import juice_shop_security_benchmark as juice
 
 
 # --- pure helpers -----------------------------------------------------------

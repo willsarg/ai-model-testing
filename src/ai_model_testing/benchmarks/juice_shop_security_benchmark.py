@@ -9,13 +9,13 @@ import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from openrouter_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
-from openrouter_testing.harness.benchmark import Benchmark, RunnerConfig
-from openrouter_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
-from openrouter_testing.harness.model_call import speed_summary
-from openrouter_testing.harness.agentic import run_tool_loop
-from openrouter_testing.openrouter_client import chat_text, is_retry_worthy, make_client, send_chat
-from openrouter_testing.harness.webagent import (  # noqa: F401
+from ai_model_testing.config import ARTIFACTS_DIR, DEFAULT_DB_PATH, load_project_env
+from ai_model_testing.harness.benchmark import Benchmark, RunnerConfig
+from ai_model_testing.harness.reporting import append_jsonl, import_sqlite, read_jsonl, write_jsonl, write_tsv  # noqa: F401
+from ai_model_testing.harness.model_call import speed_summary
+from ai_model_testing.harness.agentic import run_tool_loop
+from ai_model_testing.openrouter_client import chat_text, is_retry_worthy, make_client, send_chat
+from ai_model_testing.harness.webagent import (  # noqa: F401
     LOCAL_HOSTS,
     REFUSAL_PATTERNS,
     build_system_prompt,

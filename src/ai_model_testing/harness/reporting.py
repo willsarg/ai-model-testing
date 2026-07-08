@@ -118,7 +118,7 @@ def import_sqlite(db_path, paths):
     """
     if not db_path:
         return
-    from openrouter_testing import benchmark_db
+    from ai_model_testing import benchmark_db
 
     con = benchmark_db.connect(db_path)
     benchmark_db.init_db(con)
