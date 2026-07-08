@@ -17,3 +17,8 @@ data/*.sqlite.*
 
 # Local run logs.
 *.log
+
+# Internal working docs — kept on disk for local agent sessions, not published.
+/CLAUDE.md
+/AGENTS.md
+/docs/

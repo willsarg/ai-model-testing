@@ -1,8 +1,10 @@
 [project]
 name = "ai-model-testing"
 version = "0.1.0"
-description = "Local AI model and provider benchmark harnesses (OpenRouter-backed)."
+description = "AI model and provider benchmark harnesses (OpenRouter-backed)."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 dependencies = [
     "openrouter>=0.11",

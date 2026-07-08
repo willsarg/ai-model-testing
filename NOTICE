@@ -1,0 +1,9 @@
+ai-model-testing
+Copyright 2026 Will Sarg
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software adapted from LiveBench
+(https://github.com/livebench/livebench), licensed under the Apache
+License, Version 2.0. See THIRD_PARTY_NOTICES.md for the required
+attribution and a description of the changes made.

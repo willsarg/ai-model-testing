@@ -1,8 +1,6 @@
-# OpenRouter Testing
+# AI Model Testing
 
-Local-only benchmark harnesses for comparing OpenRouter models, providers, quantization routes, parameter presets, speed, cost, caching, and security-benchmark behavior.
-
-This repo was extracted from ad hoc Codex work in `~/.codex/openrouter-benchmarks` so future agents can resume from zero context.
+Benchmark harnesses for comparing OpenRouter models, providers, quantization routes, parameter presets, speed, cost, caching, and security-benchmark behavior. Runs locally, backed by the official OpenRouter SDK.
 
 ## Layout
 
@@ -13,9 +11,8 @@ This repo was extracted from ad hoc Codex work in `~/.codex/openrouter-benchmark
 - `src/ai_model_testing/benchmarks/`: the runnable benchmark harnesses — each a `Benchmark` subclass. Run with `python -m ai_model_testing.benchmarks.<name>`.
 - `tools/`: corpus utilities (build the model catalog, rank providers, probe ZDR endpoints).
 - `archive/`: the pre-refactor monolith and one-shot rerun/retry scripts, kept for reference (not maintained).
-- `artifacts/2026-07-05/`: historical JSONL/TSV/Markdown outputs copied from `.codex`.
-- `data/model-results.sqlite`: SQLite corpus copied from `.codex`.
-- `docs/plans/`: implementation notes and migration plan.
+- `artifacts/`: local JSONL/TSV/Markdown benchmark outputs (gitignored).
+- `data/model-results.sqlite`: local SQLite corpus (gitignored).
 - `.env`: local keys, ignored by git.
 
 ## Architecture
@@ -74,7 +71,7 @@ Do not use the management key for benchmark model calls. OpenRouter accepts it a
 Model calls go through the official [`openrouter`](https://pypi.org/project/openrouter/) Python SDK, which `uv sync` installs along with the package:
 
 ```bash
-cd ~/Documents/Github/willsarg/ai-model-testing
+cd ai-model-testing
 uv sync
 ```
 
@@ -101,13 +98,13 @@ uv run python -m pytest -q
 Import raw JSONL artifacts into SQLite:
 
 ```bash
-uv run or-import-results --db data/model-results.sqlite artifacts/2026-07-05
+uv run amt-import-results --db data/model-results.sqlite artifacts/
 ```
 
 Snapshot current OpenRouter model and endpoint metadata for models already present in SQLite:
 
 ```bash
-uv run or-snapshot-metadata --db data/model-results.sqlite
+uv run amt-snapshot-metadata --db data/model-results.sqlite
 ```
 
 ## Running the benchmarks
@@ -151,4 +148,4 @@ Account-blocked under ZDR (HTTP 404): `gmicloud/fp8`, `baidu/fp8`, `digitalocean
 
 ## Safety
 
-This repo is intended to remain local. Generated artifacts and SQLite databases are ignored by default, but they are present on disk for local analysis.
+Generated artifacts and SQLite databases are gitignored by default; they live on disk for local analysis and are not part of the repository.
