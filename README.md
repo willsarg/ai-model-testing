@@ -74,7 +74,7 @@ Do not use the management key for benchmark model calls. OpenRouter accepts it a
 Model calls go through the official [`openrouter`](https://pypi.org/project/openrouter/) Python SDK, which `uv sync` installs along with the package:
 
 ```bash
-cd ~/Documents/Github/local/ai-model-testing
+cd ~/Documents/Github/willsarg/ai-model-testing
 uv sync
 ```
 
