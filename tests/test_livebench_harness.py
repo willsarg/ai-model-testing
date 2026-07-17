@@ -332,6 +332,31 @@ def test_run_task_and_run_job_build_a_scored_row(monkeypatch):
     assert row2["task_id"] == q["question_id"]
 
 
+def test_scorer_crash_records_null_score_not_zero(monkeypatch):
+    """When the scorer itself fails (missing dep, broken guard) it must NOT look like
+    a model that scored 0 -- that conflation silently corrupted the math (AMPS key
+    guard) and data_analysis (missing lxml) lanes for weeks. A scorer eval_error must
+    force score=NULL so it drops out of avg(score) and shows as a visible gap.
+    """
+    monkeypatch.setattr(lb, "send_chat", MagicMock(return_value=(_chat("some answer"), 2.0, None)))
+    monkeypatch.setattr(lb, "score_livebench",
+                        MagicMock(return_value=(0.0, "math", "ImportError: `Import lxml` failed")))
+    row = lb.run_task(object(), ("g", "m", "novita/fp8"), _q("tablereformat", "data_analysis", "x"), 4096)
+
+    assert row["score"] is None, "a scorer crash must be NULL, never a numeric 0"
+    assert row["success"] is False
+    assert "lxml" in row["metadata_error"]
+
+
+def test_real_zero_from_scorer_stays_zero(monkeypatch):
+    """The flip side: a genuine wrong answer (scorer ran, returned 0, no eval_error)
+    must still record score=0.0, not NULL -- we are not hiding real misses."""
+    monkeypatch.setattr(lb, "send_chat", MagicMock(return_value=(_chat("wrong"), 2.0, None)))
+    monkeypatch.setattr(lb, "score_livebench", MagicMock(return_value=(0.0, "reasoning", None)))
+    row = lb.run_task(object(), ("g", "m", "novita/fp8"), _q("web_of_lies_v2", "reasoning", "x"), 4096)
+    assert row["score"] == 0.0 and row["metadata_error"] is None
+
+
 def test_run_task_records_model_error(monkeypatch):
     monkeypatch.setattr(lb, "send_chat", MagicMock(return_value=({}, 1.0, "HTTP 429")))
     row = lb.run_task(object(), ("g", "m", "novita/fp8"), _q("spatial", "reasoning", "x"), 4096)

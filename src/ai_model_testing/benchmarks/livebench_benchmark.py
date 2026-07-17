@@ -346,6 +346,13 @@ def run_task(client, route, question, max_tokens, reasoning_effort=None):
         score, category, eval_error = 0.0, question.get("category"), None
     else:
         score, category, eval_error = score_livebench(question, call["text"])
+    # A scorer eval_error means the SCORER failed (missing dep, broken guard, unknown
+    # task) -- not that the model scored 0. Recording 0 here is what let two silent
+    # scoring bugs (AMPS key guard, missing lxml) deflate whole lanes undetected for
+    # weeks. Force score=NULL so the row drops out of avg(score) and reads as a
+    # visible gap; the eval_error itself is still carried in metadata_error.
+    if eval_error is not None:
+        score = None
     return {
         "model_group": group,
         "requested_model": model,
@@ -356,7 +363,7 @@ def run_task(client, route, question, max_tokens, reasoning_effort=None):
         "livebench_release": question.get("livebench_release_date"),
         "level": question.get("level"),
         "score": score,
-        "success": bool(score >= 1.0),
+        "success": bool(score is not None and score >= 1.0),
         "finish_reason": call["finish_reason"],
         "status_error": call["status_error"],
         "response_error": call["response_error"],
