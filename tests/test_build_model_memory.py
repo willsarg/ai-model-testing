@@ -45,6 +45,16 @@ def seeded(tmp_db):
     return con
 
 
+def test_config_request_attaches_bearer_when_token(mod):
+    req = mod._config_request("org/M", "hf_secret")
+    assert req.get_header("Authorization") == "Bearer hf_secret"
+    assert req.full_url == "https://huggingface.co/org/M/resolve/main/config.json"
+
+
+def test_config_request_omits_auth_without_token(mod):
+    assert mod._config_request("org/M", None).get_header("Authorization") is None
+
+
 def test_build_row_hf_config_computes_full_footprint(mod):
     row = mod.build_row(("m", "org/M", 8.0, None, 8192), LLAMA3_8B, None)
     assert row["source"] == "hf-config"

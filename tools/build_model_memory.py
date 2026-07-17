@@ -25,11 +25,30 @@ from ai_model_testing.model_memory import compute_memory
 _HF_CONFIG_URL = "https://huggingface.co/{hf_id}/resolve/main/config.json"
 
 
-def fetch_config(hf_id, timeout=20):
-    """Return (config_dict, error_str). error_str is None on success."""
-    url = _HF_CONFIG_URL.format(hf_id=hf_id)
+def _hf_token():  # pragma: no cover - thin wrapper over huggingface_hub
+    """The token huggingface_hub would use: HF_TOKEN env var, then the
+    `huggingface-cli login` cache (~/.cache/huggingface/token). Lets gated
+    Meta/Google configs be fetched for repos the account is licensed for."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - fixed HTTPS host
+        from huggingface_hub import get_token
+        return get_token()
+    except Exception:
+        return None
+
+
+def _config_request(hf_id, token):
+    """Build the HTTPS request, attaching bearer auth when a token is available."""
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    return urllib.request.Request(_HF_CONFIG_URL.format(hf_id=hf_id), headers=headers)
+
+
+def fetch_config(hf_id, timeout=20, token=None):
+    """Return (config_dict, error_str). error_str is None on success. A token
+    (explicit, else auto-discovered) unlocks gated repos the account can access."""
+    if token is None:
+        token = _hf_token()
+    try:
+        with urllib.request.urlopen(_config_request(hf_id, token), timeout=timeout) as resp:  # noqa: S310 - fixed HTTPS host
             return json.loads(resp.read().decode("utf-8")), None
     except urllib.error.HTTPError as exc:
         return None, f"HTTP {exc.code}"
