@@ -24,6 +24,25 @@ from ai_model_testing.model_memory import compute_memory, params_b_from_safetens
 
 _HF_FILE_URL = "https://huggingface.co/{hf_id}/resolve/main/{filename}"
 
+# Curated hugging_face_id overrides: genuinely open-weight models that OpenRouter's
+# catalog carries WITHOUT an hf id, hand-verified by fetching config.json (layer
+# count noted). Community quants/GGUF/merges were rejected -- only official-org
+# repos, so param counts stay authoritative. Lives here, not in model_catalog,
+# because a catalog rebuild from OpenRouter would wipe a manual edit; the memory
+# tool layers this on top of the catalog lookup. Everything NOT here that lacks an
+# hf id (Qwen-Max/Plus, Mistral-Medium, aion/morph/mancer, glm-*-turbo, ...) is a
+# proprietary API model with no weights -- correctly left as no-hf-id.
+_HF_ID_OVERRIDES = {
+    "aion-labs/aion-rp-llama-3.1-8b": "aion-labs/Aion-RP-Llama-3.1-8B",   # 32
+    "arcee-ai/virtuoso-large": "arcee-ai/Virtuoso-Large",                 # 80
+    "deepcogito/cogito-v2.1-671b": "deepcogito/cogito-671b-v2.1",         # 61
+    "inclusionai/ling-2.6-1t": "inclusionAI/Ling-2.6-1T",                 # 80
+    "inclusionai/ling-2.6-flash": "inclusionAI/Ling-2.6-flash",           # 32
+    "inclusionai/ring-2.6-1t": "inclusionAI/Ring-2.6-1T",                 # 80
+    "mistralai/mistral-large": "mistralai/Mistral-Large-Instruct-2411",   # 88
+    "mistralai/mistral-large-2407": "mistralai/Mistral-Large-Instruct-2407",  # gated (403 until licensed)
+}
+
 
 def _hf_token():  # pragma: no cover - thin wrapper over huggingface_hub
     """The token huggingface_hub would use: HF_TOKEN env var, then the
@@ -151,6 +170,7 @@ def build_all(con, catalog_rows, concurrency):
     """Fetch configs concurrently, then upsert serially (SQLite single-writer)."""
     def work(row):
         model_id, hf_id, total_b, active_b, ctx = row
+        hf_id = _HF_ID_OVERRIDES.get(model_id) or hf_id  # curated id where OpenRouter has none
         config, error = fetch_config(hf_id) if hf_id else (None, None)
         param_note = None
         # Backfill a missing parameter count from the safetensors index (its byte

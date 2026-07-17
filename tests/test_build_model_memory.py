@@ -55,6 +55,33 @@ def test_hf_file_request_omits_auth_without_token(mod):
     assert mod._hf_file_request("org/M", "config.json", None).get_header("Authorization") is None
 
 
+def test_work_uses_curated_hf_id_override_when_catalog_has_none(mod, seeded, monkeypatch):
+    # a model OpenRouter carries with no hf id, but which we've mapped by hand
+    seeded.execute(
+        "INSERT INTO model_catalog (model_id, publisher, context_length, total_params_b, "
+        "hugging_face_id, captured_at, raw_json) VALUES (?,?,?,?,?,?,?)",
+        ("inclusionai/ling-2.6-flash", "inclusionai", 8192, None, "", "t", "{}"),
+    )
+    seeded.commit()
+    monkeypatch.setitem(mod._HF_ID_OVERRIDES, "inclusionai/ling-2.6-flash", "inclusionAI/Ling-2.6-flash")
+
+    fetched = {}
+
+    def fake_fetch(hf, **k):
+        fetched["hf_id"] = hf
+        return LLAMA3_8B, None
+
+    monkeypatch.setattr(mod, "fetch_config", fake_fetch)
+    monkeypatch.setattr(mod, "fetch_safetensors_total_size", lambda hf, **k: None)
+
+    rows = mod.select_catalog(seeded, ["inclusionai/ling-2.6-flash"], None, None)
+    mod.build_all(seeded, rows, concurrency=1)
+
+    assert fetched["hf_id"] == "inclusionAI/Ling-2.6-flash"  # override used, not the empty catalog id
+    src = seeded.execute("SELECT source FROM model_memory WHERE model_id='inclusionai/ling-2.6-flash'").fetchone()[0]
+    assert src == "hf-config"
+
+
 def test_work_backfills_params_from_safetensors_when_name_lacks_them(mod, seeded, monkeypatch):
     # a catalog model with a config but NO parsed params gets its count recovered
     seeded.execute(
