@@ -5,6 +5,7 @@ dicts inline and score them directly. If LiveBench isn't installed (it's an
 optional external clone), the whole module skips rather than failing the suite.
 """
 
+import os
 import sys
 
 import pytest
@@ -190,6 +191,119 @@ def test_openrouter_latex_equiv_raises_on_error(monkeypatch):
         lb._openrouter_latex_equiv("x", "y")
 
 
+def test_amps_precondition_survives_overlapping_scorers(monkeypatch):
+    """Scoring runs in concurrent worker threads and ``os.environ`` is process-global,
+    so claiming the key per-call and releasing it on exit races: the first scorer to
+    finish pops the key while another is still inside the guard, resurrecting the
+    RuntimeError. Overlap must be refcounted -- the placeholder lives until the *last*
+    scorer leaves. Nesting reproduces that interleaving deterministically; live, it hit
+    1 of 100 AMPS rows at --concurrency 8.
+    """
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    # Overlapping, NOT nested: `with` blocks would force LIFO exit, and the inner
+    # scorer correctly declines to release a key it never claimed. The live failure
+    # is FIFO -- the scorer that claimed the key finishes first and releases it while
+    # a later one is still inside its guard. Drive __enter__/__exit__ by hand to pin
+    # that interleaving down deterministically.
+    first = lb._amps_tiebreak_precondition()
+    second = lb._amps_tiebreak_precondition()
+
+    first.__enter__()                       # claims the placeholder
+    second.__enter__()                      # enters while first still holds it
+    first.__exit__(None, None, None)        # first finishes and releases
+
+    try:
+        # `second` is still mid-scoring; its guard has not run yet.
+        assert os.environ.get("OPENAI_API_KEY") == lb._AMPS_KEY_PLACEHOLDER
+    finally:
+        second.__exit__(None, None, None)
+
+    assert "OPENAI_API_KEY" not in os.environ
+
+
+def test_amps_precondition_holds_under_real_threads(monkeypatch):
+    """The hand-driven test above pins the exact interleaving; this one exercises the
+    real shape -- N worker threads scoring at once, as `--concurrency 8` does. Every
+    scorer must see the placeholder for its whole scope, and it must be gone after the
+    last one leaves.
+    """
+    import threading
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    workers = 8
+    all_inside = threading.Barrier(workers)
+    seen = []
+    lock = threading.Lock()
+
+    def worker():
+        with lb._amps_tiebreak_precondition():
+            all_inside.wait(timeout=5)  # force every scope to overlap
+            with lock:
+                seen.append(os.environ.get("OPENAI_API_KEY"))
+
+    threads = [threading.Thread(target=worker) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert len(seen) == workers
+    assert all(v == lb._AMPS_KEY_PLACEHOLDER for v in seen), seen
+    assert "OPENAI_API_KEY" not in os.environ
+    assert lb._amps_key_depth == 0
+
+
+def test_amps_precondition_leaves_a_real_key_untouched(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key")
+    with lb._amps_tiebreak_precondition():
+        assert os.environ["OPENAI_API_KEY"] == "sk-real-key"
+    assert os.environ["OPENAI_API_KEY"] == "sk-real-key"
+
+
+def test_openrouter_latex_equiv_pins_zdr(monkeypatch):
+    """The tie-breaker ships ground-truth and model answers to another model, so it
+    must honor the same zero-data-retention pin every benchmark call uses. It is the
+    one scoring path that leaves the process, and it was unpinned while the env guard
+    kept it dead code; making it reachable must not quietly open a non-ZDR route."""
+    send = MagicMock(return_value=({"choices": [{"message": {"content": "yes"}}]}, 1.0, None))
+    monkeypatch.setattr(lb, "send_chat", send)
+    monkeypatch.setattr(lb, "_tiebreak_client", object())
+
+    lb._openrouter_latex_equiv("x", "x")
+
+    assert send.call_args.kwargs["provider"] == {"zdr": True}
+
+
+def test_amps_tiebreak_is_reachable_without_an_openai_key(monkeypatch):
+    """AMPS_Hard gates its LLM tie-breaker behind ``os.environ['OPENAI_API_KEY']``
+    and raises when unset -- a precondition checked one line *above* the
+    ``is_equiv_llm`` we replace. Patching that function is therefore not enough on
+    its own: with no key the guard short-circuits, our OpenRouter-routed tie-breaker
+    never runs, and a sympy-inconclusive answer is scored 0 with an eval_error
+    instead of being adjudicated. Observed live 2026-07-17 -- it silently produced
+    277 unverified zeros (13.7%) across the livebench-math corpus.
+    """
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    calls = []
+
+    def _fake_tiebreak(x1, x2):
+        calls.append((x1, x2))
+        return True
+
+    monkeypatch.setattr(lb._amps_utils, "is_equiv_llm", _fake_tiebreak)
+    # ground truth "1" vs answer "2": sympy resolves them as NOT equivalent, which
+    # is exactly the branch that hands off to the tie-breaker.
+    question = _q("amps_hard", "math", "1")
+    score, category, eval_error = lb.score_livebench(question, "so the answer is \\boxed{2}")
+
+    assert eval_error is None, f"tie-breaker unreachable: {eval_error}"
+    assert calls, "is_equiv_llm was never called -- the env guard short-circuited it"
+    assert score == 1
+    assert category == "math"
+    assert "OPENAI_API_KEY" not in os.environ, "placeholder key must not leak past scoring"
+
+
 # --- call_model / run_task / run_job (send_chat mocked) ----------------------
 
 def _chat(text, **usage):
@@ -284,11 +398,15 @@ def test_parse_args_defaults(monkeypatch):
 
 # --- remaining branch coverage ----------------------------------------------
 
-def test_score_amps_hard_branch_is_reached():
-    # exercises the amps_hard dispatch line (sympy runs in a subprocess);
-    # OPENAI_API_KEY is unset so the LLM tie-break path raises and is caught.
+def test_score_amps_hard_branch_is_reached(monkeypatch):
+    # Exercises the amps_hard dispatch line (sympy runs in a subprocess). The
+    # tie-breaker is stubbed: "\\boxed{1}" vs "\\frac{1}{2}" is sympy-inconclusive,
+    # so scoring now genuinely reaches is_equiv_llm and would otherwise build a
+    # real client. Stubbing keeps this a local, offline scoring test.
+    monkeypatch.setattr(lb._amps_utils, "is_equiv_llm", lambda x1, x2: False)
     score, cat, err = lb.score_livebench(_q("amps_hard", "math", "\\frac{1}{2}"), "\\boxed{1}")
     assert isinstance(score, float) and cat == "math"
+    assert err is None
 
 
 def test_score_instruction_following_branch(monkeypatch):

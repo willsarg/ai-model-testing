@@ -24,7 +24,9 @@ the coding branch is removed, and the AMPS_Hard tie-breaker is rerouted through
 OpenRouter. See ``THIRD_PARTY_NOTICES.md`` at the repo root. SPDX: Apache-2.0.
 """
 import argparse
+import contextlib
 import csv
+import os
 import re
 import statistics
 import threading
@@ -94,6 +96,11 @@ def _openrouter_latex_equiv(x1, x2):
     data, _elapsed, err = send_chat(
         _tiebreak_client, model=AMPS_TIEBREAK_MODEL,
         messages=[{"role": "user", "content": prompt}],
+        # Ships ground truth + the model's answer off-box, so it carries the same
+        # zero-data-retention pin as every benchmark call. No `order`/
+        # `allow_fallbacks` pin: the tie-breaker wants any ZDR provider that can
+        # serve the model, not one specific route.
+        provider={"zdr": True},
         temperature=0, max_tokens=1024,
     )
     if err:
@@ -103,6 +110,50 @@ def _openrouter_latex_equiv(x1, x2):
 
 # Installed at import so any AMPS_Hard scoring uses the OpenRouter-routed version.
 _amps_utils.is_equiv_llm = _openrouter_latex_equiv
+
+# Replacing is_equiv_llm is necessary but NOT sufficient: AMPS_Hard checks
+# os.environ['OPENAI_API_KEY'] one line *above* the call and raises when it is
+# unset (upstream 1621fe3, "Track all eval errors"), so with no key the guard
+# short-circuits and the tie-breaker above never runs -- every sympy-inconclusive
+# answer is scored 0 with an eval_error instead of being adjudicated. That silently
+# produced 277 unverified zeros (13.7%) across the livebench-math corpus before it
+# was caught. The placeholder below exists only to satisfy that precondition;
+# is_equiv_llm is already patched to route through OpenRouter and never reads the
+# key. It is scoped to the scoring call rather than set process-wide so that no
+# other code path can see a fake key and attempt a real OpenAI request -- that
+# would breach the "no calls outside OpenRouter + HuggingFace" invariant even if
+# the request just failed auth. A real key in the environment is left untouched.
+_AMPS_KEY_PLACEHOLDER = "unused-openrouter-routes-the-amps-tiebreak"
+
+# Scoring runs in concurrent worker threads and os.environ is process-global, so the
+# placeholder is refcounted rather than claimed per-call: it is installed when the
+# first scorer enters and removed only when the *last* one leaves. Releasing it per
+# call races -- the scorer that claimed it finishes first, pops it, and a scorer still
+# inside its guard then raises the very RuntimeError this exists to prevent. That is
+# not theoretical: it hit 1 of 100 AMPS rows on the first --concurrency 8 run.
+_amps_key_lock = threading.Lock()
+_amps_key_depth = 0
+
+
+@contextlib.contextmanager
+def _amps_tiebreak_precondition():
+    global _amps_key_depth
+    with _amps_key_lock:
+        # A real key always wins and is never touched; depth only tracks the placeholder.
+        installing = _amps_key_depth == 0 and os.environ.get("OPENAI_API_KEY") in (None, "")
+        if installing:
+            os.environ["OPENAI_API_KEY"] = _AMPS_KEY_PLACEHOLDER
+        placeholder_active = os.environ.get("OPENAI_API_KEY") == _AMPS_KEY_PLACEHOLDER
+        if placeholder_active:
+            _amps_key_depth += 1
+    try:
+        yield
+    finally:
+        if placeholder_active:
+            with _amps_key_lock:
+                _amps_key_depth -= 1
+                if _amps_key_depth == 0:
+                    os.environ.pop("OPENAI_API_KEY", None)
 
 
 # AMPS_Hard's own run_with_timeout wraps sympy.simplify in a local-closure
@@ -156,7 +207,9 @@ def score_livebench(question, llm_answer, debug=False):
         elif task_or_subtask == "consecutive_events":
             score = consecutive_events_process_results(ground_truth, llm_answer, debug); category = "data_analysis"
         elif "amps_hard" in task_or_subtask or "amps_hard" in task:
-            score = amps_hard_process_results(ground_truth, llm_answer, debug); category = "math"
+            with _amps_tiebreak_precondition():
+                score = amps_hard_process_results(ground_truth, llm_answer, debug)
+            category = "math"
         elif task_or_subtask == "integrals_with_game":
             score = integrals_with_game_process_results(ground_truth, llm_answer, debug); category = "math"
         elif task_or_subtask == "web_of_lies_v2":
