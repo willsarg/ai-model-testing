@@ -9,7 +9,7 @@ Benchmark harnesses for comparing OpenRouter models, providers, quantization rou
 - `src/ai_model_testing/harness/`: the shared harness machinery — scheduler, `Benchmark` base class, and reusable per-call / agentic / reporting building blocks.
 - `src/ai_model_testing/db/`: SQLite storage — `schema`, `classify`, `importer`, re-exported through the `benchmark_db` facade.
 - `src/ai_model_testing/benchmarks/`: the runnable benchmark harnesses — each a `Benchmark` subclass. Run with `python -m ai_model_testing.benchmarks.<name>`.
-- `tools/`: corpus utilities (build the model catalog, rank providers, probe ZDR endpoints).
+- `tools/`: corpus utilities (build the model catalog, rank providers, probe ZDR endpoints, compute per-model memory footprint, check corpus health).
 - `archive/`: the pre-refactor monolith and one-shot rerun/retry scripts, kept for reference (not maintained).
 - `artifacts/`: local JSONL/TSV/Markdown benchmark outputs (gitignored).
 - `data/model-results.sqlite`: local SQLite corpus (gitignored).

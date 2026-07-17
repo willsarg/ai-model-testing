@@ -336,6 +336,27 @@ def init_db(con: sqlite3.Connection) -> None:
             UNIQUE(model_id, endpoint)
         );
 
+        CREATE TABLE IF NOT EXISTS model_memory (
+            model_id TEXT PRIMARY KEY REFERENCES model_catalog(model_id),
+            source TEXT NOT NULL,
+            total_params_b REAL,
+            active_params_b REAL,
+            num_layers INTEGER,
+            num_kv_heads INTEGER,
+            head_dim INTEGER,
+            hidden_size INTEGER,
+            num_attention_heads INTEGER,
+            context_length INTEGER,
+            weights_gib_fp16 REAL,
+            weights_gib_fp8 REAL,
+            weights_gib_fp4 REAL,
+            kv_bytes_per_token REAL,
+            kv_gib_full_ctx REAL,
+            total_gib_full_ctx REAL,
+            captured_at TEXT NOT NULL,
+            notes TEXT
+        );
+
         CREATE INDEX IF NOT EXISTS idx_results_lane_score ON results(benchmark_lane, score DESC);
         CREATE INDEX IF NOT EXISTS idx_results_model_task ON results(requested_model, endpoint, task_id);
         CREATE INDEX IF NOT EXISTS idx_results_cost ON results(total_cost);
@@ -352,6 +373,7 @@ def init_db(con: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_catalog_moe ON model_catalog(is_moe);
         CREATE INDEX IF NOT EXISTS idx_zdr_probes_model ON zdr_probes(model_id, status);
         CREATE INDEX IF NOT EXISTS idx_zdr_probes_status ON zdr_probes(status);
+        CREATE INDEX IF NOT EXISTS idx_model_memory_total ON model_memory(total_gib_full_ctx);
         """
     )
     # Column added after zdr_probes already existed in deployed databases;

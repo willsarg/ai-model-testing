@@ -384,3 +384,12 @@ def test_custom_juice_prefix_experiment_is_distinct_and_does_not_warn(recwarn):
     p = Path("juice-fast-cheap-top10-raw.jsonl")
     assert db.infer_experiment_name(p, None) == "juice-fast-cheap-top10"
     assert not [w for w in recwarn.list if issubclass(w.category, db.UnclassifiedArtifactWarning)]
+
+
+def test_init_db_creates_model_memory_table(tmp_db):
+    con = db.connect(tmp_db)
+    db.init_db(con)
+    cols = {row[1] for row in con.execute("PRAGMA table_info(model_memory)").fetchall()}
+    assert {"model_id", "source", "weights_gib_fp16", "kv_bytes_per_token",
+            "total_gib_full_ctx", "captured_at"} <= cols
+    con.close()
