@@ -70,6 +70,27 @@ def test_compute_memory_resolves_nested_multimodal_config():
     assert out["num_layers"] == 32 and out["kv_bytes_per_token"] == 131072
 
 
+def test_storage_bytes_per_param_from_dtype_and_quant():
+    assert mm.storage_bytes_per_param({"torch_dtype": "bfloat16"}) == 2.0
+    assert mm.storage_bytes_per_param({"torch_dtype": "float32"}) == 4.0
+    # fp8-quantized weights (DeepSeek): quant_method wins over the bf16 compute dtype
+    assert mm.storage_bytes_per_param(
+        {"torch_dtype": "bfloat16", "quantization_config": {"quant_method": "fp8"}}) == 1.0
+    # 4-bit (awq/gptq) via bit count
+    assert mm.storage_bytes_per_param({"quantization_config": {"bits": 4}}) == 0.5
+    # no dtype declared (e.g. Hy3): default to bf16
+    assert mm.storage_bytes_per_param({}) == 2.0
+
+
+def test_params_b_from_safetensors_reference():
+    # phi-4: 29319014400 bytes / 2 (bf16) / 1e9 = 14.66B (it is a 14B model)
+    assert abs(mm.params_b_from_safetensors(29319014400, {"torch_dtype": "bfloat16"}) - 14.6595) < 1e-3
+    # deepseek fp8: 159609485896 / 1 / 1e9 -- bf16 would halve it
+    assert abs(mm.params_b_from_safetensors(
+        159609485896, {"torch_dtype": "bfloat16", "quantization_config": {"quant_method": "fp8"}}) - 159.61) < 1e-2
+    assert mm.params_b_from_safetensors(None, {}) is None
+
+
 def test_compute_memory_partial_when_arch_missing():
     # no architecture -> KV fields null, weights still computed
     out = mm.compute_memory(total_params_b=8.0, active_params_b=None,

@@ -45,14 +45,38 @@ def seeded(tmp_db):
     return con
 
 
-def test_config_request_attaches_bearer_when_token(mod):
-    req = mod._config_request("org/M", "hf_secret")
+def test_hf_file_request_attaches_bearer_and_builds_url(mod):
+    req = mod._hf_file_request("org/M", "config.json", "hf_secret")
     assert req.get_header("Authorization") == "Bearer hf_secret"
     assert req.full_url == "https://huggingface.co/org/M/resolve/main/config.json"
 
 
-def test_config_request_omits_auth_without_token(mod):
-    assert mod._config_request("org/M", None).get_header("Authorization") is None
+def test_hf_file_request_omits_auth_without_token(mod):
+    assert mod._hf_file_request("org/M", "config.json", None).get_header("Authorization") is None
+
+
+def test_work_backfills_params_from_safetensors_when_name_lacks_them(mod, seeded, monkeypatch):
+    # a catalog model with a config but NO parsed params gets its count recovered
+    seeded.execute(
+        "INSERT INTO model_catalog (model_id, publisher, context_length, total_params_b, "
+        "hugging_face_id, captured_at, raw_json) VALUES (?,?,?,?,?,?,?)",
+        ("deepseek/flash", "deepseek", 8192, None, "deepseek-ai/Flash", "t", "{}"),
+    )
+    seeded.commit()
+
+    monkeypatch.setattr(mod, "fetch_config", lambda hf, **k: (LLAMA3_8B, None))
+    # 32e9 bytes at bf16 (2) -> 16.0B params
+    monkeypatch.setattr(mod, "fetch_safetensors_total_size", lambda hf, **k: 32_000_000_000)
+
+    rows = mod.select_catalog(seeded, ["deepseek/flash"], None, None)
+    mod.build_all(seeded, rows, concurrency=1)
+
+    r = seeded.execute(
+        "SELECT total_params_b, weights_gib_fp16, total_gib_full_ctx, notes "
+        "FROM model_memory WHERE model_id='deepseek/flash'").fetchone()
+    assert abs(r[0] - 16.0) < 1e-6            # params backfilled
+    assert r[1] is not None and r[2] is not None  # weights + total now computed
+    assert r[3] == "params from safetensors index"
 
 
 def test_build_row_hf_config_computes_full_footprint(mod):

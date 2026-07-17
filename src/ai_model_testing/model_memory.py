@@ -29,6 +29,37 @@ _KV_DTYPE_BYTES = 2  # fp16 KV cache
 _NESTED_ARCH_KEYS = ("text_config", "llm_config", "language_config")
 
 
+_DTYPE_BYTES = {
+    "bfloat16": 2.0, "float16": 2.0, "half": 2.0,
+    "float32": 4.0, "float": 4.0,
+    "float8_e4m3fn": 1.0, "float8_e5m2": 1.0, "float8": 1.0,
+}
+
+
+def storage_bytes_per_param(config: dict[str, Any]) -> float:
+    """Bytes per stored weight, for turning a safetensors total byte size into a
+    parameter count. A quantization_config wins over torch_dtype: DeepSeek ships
+    fp8 weights (1 byte) while declaring a bfloat16 compute dtype, so trusting
+    torch_dtype would halve the count. Falls back to bf16 when nothing is declared."""
+    quant = config.get("quantization_config") or {}
+    method = str(quant.get("quant_method") or "").lower()
+    if "fp8" in method or "float8" in method:
+        return 1.0
+    bits = quant.get("bits") or quant.get("w_bit")
+    if bits:
+        return float(bits) / 8.0
+    dtype = str(config.get("torch_dtype") or config.get("dtype") or "").lower()
+    return _DTYPE_BYTES.get(dtype, 2.0)
+
+
+def params_b_from_safetensors(total_size_bytes: int | None, config: dict[str, Any]) -> float | None:
+    """Total parameters (billions) = weight bytes / bytes-per-param / 1e9.
+    ``total_size_bytes`` is safetensors' metadata.total_size (all weight tensors)."""
+    if not total_size_bytes:
+        return None
+    return total_size_bytes / storage_bytes_per_param(config) / 1e9
+
+
 def weights_gib(total_params_b: float | None, quant: str) -> float | None:
     if total_params_b is None:
         return None

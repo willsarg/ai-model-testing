@@ -20,9 +20,9 @@ import urllib.request
 from datetime import datetime, timezone
 
 from ai_model_testing.config import DEFAULT_DB_PATH, load_project_env
-from ai_model_testing.model_memory import compute_memory
+from ai_model_testing.model_memory import compute_memory, params_b_from_safetensors
 
-_HF_CONFIG_URL = "https://huggingface.co/{hf_id}/resolve/main/config.json"
+_HF_FILE_URL = "https://huggingface.co/{hf_id}/resolve/main/{filename}"
 
 
 def _hf_token():  # pragma: no cover - thin wrapper over huggingface_hub
@@ -36,10 +36,10 @@ def _hf_token():  # pragma: no cover - thin wrapper over huggingface_hub
         return None
 
 
-def _config_request(hf_id, token):
-    """Build the HTTPS request, attaching bearer auth when a token is available."""
+def _hf_file_request(hf_id, filename, token):
+    """Build the HTTPS request for a repo file, attaching bearer auth when available."""
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    return urllib.request.Request(_HF_CONFIG_URL.format(hf_id=hf_id), headers=headers)
+    return urllib.request.Request(_HF_FILE_URL.format(hf_id=hf_id, filename=filename), headers=headers)
 
 
 def fetch_config(hf_id, timeout=20, token=None):
@@ -48,7 +48,8 @@ def fetch_config(hf_id, timeout=20, token=None):
     if token is None:
         token = _hf_token()
     try:
-        with urllib.request.urlopen(_config_request(hf_id, token), timeout=timeout) as resp:  # noqa: S310 - fixed HTTPS host
+        req = _hf_file_request(hf_id, "config.json", token)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed HTTPS host
             return json.loads(resp.read().decode("utf-8")), None
     except urllib.error.HTTPError as exc:
         return None, f"HTTP {exc.code}"
@@ -56,10 +57,27 @@ def fetch_config(hf_id, timeout=20, token=None):
         return None, repr(exc)
 
 
-def build_row(catalog_row, config, error):
+def fetch_safetensors_total_size(hf_id, timeout=20, token=None):
+    """Total weight bytes from ``model.safetensors.index.json`` (metadata.total_size),
+    or None if the model has no shard index (e.g. single-file repos) or the fetch
+    fails. Used to recover a parameter count when the model name doesn't encode one."""
+    if token is None:
+        token = _hf_token()
+    try:
+        req = _hf_file_request(hf_id, "model.safetensors.index.json", token)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed HTTPS host
+            index = json.loads(resp.read().decode("utf-8"))
+        return (index.get("metadata") or {}).get("total_size")
+    except Exception:  # noqa: BLE001 - absence is expected (single-file repos, gated)
+        return None
+
+
+def build_row(catalog_row, config, error, param_note=None):
     """Assemble a model_memory row dict from a catalog row and a fetched config.
 
     catalog_row: (model_id, hugging_face_id, total_params_b, active_params_b, context_length)
+    param_note: set when total_params_b was recovered from the safetensors index
+    rather than the model name, for provenance.
     """
     model_id, hf_id, total_b, active_b, ctx = catalog_row
     if not hf_id:
@@ -79,7 +97,7 @@ def build_row(catalog_row, config, error):
         source = "incomplete-config"
 
     return {
-        "model_id": model_id, "source": source, "notes": error,
+        "model_id": model_id, "source": source, "notes": error or param_note,
         "captured_at": datetime.now(timezone.utc).isoformat(), **mem,
     }
 
@@ -132,9 +150,18 @@ def select_catalog(con, models, publishers, max_models):
 def build_all(con, catalog_rows, concurrency):
     """Fetch configs concurrently, then upsert serially (SQLite single-writer)."""
     def work(row):
-        _model_id, hf_id, *_ = row
+        model_id, hf_id, total_b, active_b, ctx = row
         config, error = fetch_config(hf_id) if hf_id else (None, None)
-        return build_row(row, config, error)
+        param_note = None
+        # Backfill a missing parameter count from the safetensors index (its byte
+        # size / storage-dtype bytes), so name-less models (deepseek-v4-flash, hy3,
+        # the Kimi family, ...) still get weights and a full-footprint total.
+        if total_b is None and config and not error:
+            total_size = fetch_safetensors_total_size(hf_id)
+            if total_size:
+                total_b = params_b_from_safetensors(total_size, config)
+                param_note = "params from safetensors index"
+        return build_row((model_id, hf_id, total_b, active_b, ctx), config, error, param_note)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         built = list(pool.map(work, catalog_rows))
